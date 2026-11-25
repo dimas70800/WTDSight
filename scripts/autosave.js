@@ -9,6 +9,9 @@ function forcedSave()
 
     //alert(lang === ru ? "Принудительно сохранено!" : "Force-saved!");
     saveNotify();
+    if (typeof syncGDriveAutosave === 'function') {
+        syncGDriveAutosave();
+    }
 }
 
 function restoreFromStorage()
@@ -31,6 +34,10 @@ function autosaveRoutine()
     else
     {
         //console.log("Nothing to autosave");
+    }
+
+    if (typeof syncGDriveAutosave === 'function') {
+        syncGDriveAutosave();
     }
 }
 
