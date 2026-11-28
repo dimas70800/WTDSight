@@ -354,12 +354,21 @@ const ru =
     vectorizeQuadsDenoiseLabel: "Убрать одиночные пиксели",
     vectorizeQuadsSmoothLabel: "Сглаживание",
     vectorizeQuadsIgnoreAlphaLabel: "Заливать прозрачный фон",
+    vectorizeTextColorMaxLabel: "Лимит точек:",
+    vectorizeTextColorDetailLabel: "Проработка деталей:",
+    vectorizeTextColorCreatedLabel: "Точек создано",
+    vectorizeTextColorText: "точек",
+    vectorizeApplyNoTextColor: "Нет точек для применения! Сначала обработайте изображение.",
     autoOptimizedResolution: "(авто-оптимизация разрешения)",
     fillRestoreBtn: "Предыдущая зона",
 
     ctxDelete: "Удалить",
     ctxCopy: "Копировать",
     ctxPaste: "Вставить",
+    ctxBringToFront: "На передний план",
+    ctxBringForward: "На уровень выше",
+    ctxSendBackward: "На уровень ниже",
+    ctxSendToBack: "На задний план",
     ctxUndo: "Отмена",
     ctxRedo: "Вернуть",
     ctxSave: "Принудительно сохранить",
@@ -369,7 +378,19 @@ const ru =
 
     eraserTitleText: "Ластик",
     eraserDescription: "Проведите по холсту, чтобы стереть линии или четырёхугольники",
-    eraserThicknessLabel: "Толщина ластика"
+    eraserThicknessLabel: "Толщина ластика",
+
+    textColorLabel: "Цвет текста",
+    wtSpecialSymbolsTitle: "Специальные символы",
+    textObj: "Текст",
+    textContentInfo: "Текст",
+    textSizeInfo: "Размер",
+    textColorInfo: "Цвет",
+    textAlphaInfo: "Прозрачность",
+    textPosX: "Положение X",
+    textPosY: "Положение Y",
+    textAlignInfo: "Выравнивание",
+    textHighlightInfo: "Подсветка"
 };
 
 const en =
@@ -729,12 +750,21 @@ const en =
     vectorizeQuadsDenoiseLabel: "Remove single pixels",
     vectorizeQuadsSmoothLabel: "Smoothing",
     vectorizeQuadsIgnoreAlphaLabel: "Fill transparent background",
+    vectorizeTextColorMaxLabel: "Point limit:",
+    vectorizeTextColorDetailLabel: "Detail focus:",
+    vectorizeTextColorCreatedLabel: "Points created",
+    vectorizeTextColorText: "points",
+    vectorizeApplyNoTextColor: "No points to apply! Process the image first.",
     autoOptimizedResolution: "(auto-optimized resolution)",
     fillRestoreBtn: "Previous zone",
 
     ctxDelete: "Delete",
     ctxCopy: "Copy",
     ctxPaste: "Paste",
+    ctxBringToFront: "Bring to front",
+    ctxBringForward: "Bring forward",
+    ctxSendBackward: "Send backward",
+    ctxSendToBack: "Send to back",
     ctxUndo: "Undo",
     ctxRedo: "Redo",
     ctxSave: "Force save",
@@ -744,7 +774,19 @@ const en =
 
     eraserTitleText: "Eraser",
     eraserDescription: "Drag across the canvas to erase lines or quads",
-    eraserThicknessLabel: "Eraser thickness"
+    eraserThicknessLabel: "Eraser thickness",
+
+    textColorLabel: "Text color",
+    wtSpecialSymbolsTitle: "Special symbols",
+    textObj: "Text",
+    textContentInfo: "Text",
+    textSizeInfo: "Size",
+    textColorInfo: "Color",
+    textAlphaInfo: "Alpha",
+    textPosX: "Position X",
+    textPosY: "Position Y",
+    textAlignInfo: "Align",
+    textHighlightInfo: "Highlight"
 };
 
 const langDependent =
@@ -1026,11 +1068,17 @@ const langDependent =
         "vectorizeQuadsDenoiseLabel",
         "vectorizeQuadsSmoothLabel",
         "vectorizeQuadsIgnoreAlphaLabel",
+        "vectorizeTextColorMaxLabel",
+        "vectorizeTextColorDetailLabel",
         "fillRestoreBtn",
 
         "ctxDelete",
         "ctxCopy",
         "ctxPaste",
+        "ctxBringToFront",
+        "ctxBringForward",
+        "ctxSendBackward",
+        "ctxSendToBack",
         "ctxUndo",
         "ctxRedo",
         "ctxSave",
@@ -1038,7 +1086,9 @@ const langDependent =
 
         "eraserTitleText",
         "eraserDescription",
-        "eraserThicknessLabel"
+        "eraserThicknessLabel",
+        "textColorLabel",
+        "wtSpecialSymbolsTitle"
     ];
 
 function changeLang(to) {
@@ -1062,6 +1112,13 @@ function changeLang(to) {
         }
         catch (e) {
 
+        }
+    }
+
+    if (typeof window.getVectorizeMode === 'function' && window.getVectorizeMode() === 'textColor') {
+        const createdLabel = el("vectorizeLinesCreatedLabel");
+        if (createdLabel && lang.vectorizeTextColorCreatedLabel) {
+            createdLabel.innerHTML = lang.vectorizeTextColorCreatedLabel;
         }
     }
 

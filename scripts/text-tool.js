@@ -2,6 +2,8 @@ let currentOpentypeFont = null;
 let textToolState = {
     active: false,
     rect: { x: 0, y: 0, w: 0.5, h: 0.1 }, 
+    manualHeight: 0,
+    lastRequiredHeight: 0,
     action: null, 
     offsetX: 0,
     offsetY: 0
@@ -13,13 +15,60 @@ const fontSelector = document.getElementById('fontSelector');
 const customFontDiv = document.getElementById('customFontDiv');
 const fontFileNameDisplay = document.getElementById('fontFileName');
 
+function isWTTextMode() {
+    return !!(fontSelector && fontSelector.value === 'wt_text');
+}
+
+function getWTTextColor() {
+    const hexEl = document.getElementById('textColorInput');
+    const hex = (hexEl && /^#[0-9a-fA-F]{6}$/.test(hexEl.value)) ? hexEl.value : '#000000';
+    return {
+        r: parseInt(hex.substr(1, 2), 16),
+        g: parseInt(hex.substr(3, 2), 16),
+        b: parseInt(hex.substr(5, 2), 16),
+        a: 255
+    };
+}
+
+function updateTextToolUI() {
+    const isWT = isWTTextMode();
+    const fillContainer = document.getElementById('textFillContainer');
+    const colorContainer = document.getElementById('textColorContainer');
+    const simplifyContainer = document.getElementById('textSimplifyContainer');
+    const symbolsPanel = document.getElementById('wtSpecialSymbolsPanel');
+
+    if (fillContainer) fillContainer.style.display = isWT ? 'none' : 'flex';
+    if (colorContainer) colorContainer.style.display = isWT ? 'flex' : 'none';
+    if (simplifyContainer) simplifyContainer.style.display = isWT ? 'none' : 'flex';
+    if (symbolsPanel) symbolsPanel.style.display = isWT ? 'flex' : 'none';
+}
+
+function toggleWTSymbolsCollapse(e) {
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+    const panel = document.getElementById('wtSpecialSymbolsPanel');
+    if (panel) panel.classList.toggle('collapsed');
+}
+
 if (fontSelector) {
     fontSelector.addEventListener('change', function() {
         const val = this.value;
+        updateTextToolUI();
 
         if (val === "custom") {
             if(customFontDiv) customFontDiv.style.display = "block";
             fontFileNameDisplay.textContent = lang.uploadFontTextInfo;
+        } else if (val === "wt_text") {
+            if(customFontDiv) customFontDiv.style.display = "none";
+            fontFileNameDisplay.textContent = lang.selectedTextInfo + "War Thunder";
+            const txtEl = document.getElementById('textInputContent');
+            if (txtEl && /[\r\n]/.test(txtEl.value)) {
+                txtEl.value = txtEl.value.replace(/[\r\n]+/g, '');
+            }
+            if (document.fonts && document.fonts.load) {
+                document.fonts.load('16px WTPTSans').catch(() => {});
+                document.fonts.load('16px WTSymbols', '\u2577\u252A').catch(() => {});
+            }
+            updateTextPreview();
         } else {
             if(customFontDiv) customFontDiv.style.display = "none";
             loadExternalFont(val);
@@ -64,7 +113,35 @@ document.getElementById('fontFile').addEventListener('change', function(e) {
     reader.readAsArrayBuffer(file);
 });
 
-document.getElementById('textInputContent').addEventListener('input', updateTextPreview);
+const textInputContentEl = document.getElementById('textInputContent');
+const wtSymbolsGridEl = document.getElementById('wtSymbolsGrid');
+if (wtSymbolsGridEl && textInputContentEl) {
+    wtSymbolsGridEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('.wt-symbol-btn');
+        if (!btn) return;
+        const sym = btn.getAttribute('data-insert') || '';
+        if (!sym) return;
+        const start = textInputContentEl.selectionStart ?? textInputContentEl.value.length;
+        const end = textInputContentEl.selectionEnd ?? textInputContentEl.value.length;
+        const val = textInputContentEl.value;
+        textInputContentEl.value = val.slice(0, start) + sym + val.slice(end);
+        const nextPos = start + sym.length;
+        textInputContentEl.focus();
+        textInputContentEl.setSelectionRange(nextPos, nextPos);
+        updateTextPreview();
+    });
+}
+textInputContentEl.addEventListener('keydown', (e) => {
+    if (isWTTextMode() && e.key === 'Enter') {
+        e.preventDefault();
+    }
+});
+textInputContentEl.addEventListener('input', () => {
+    if (isWTTextMode() && /[\r\n]/.test(textInputContentEl.value)) {
+        textInputContentEl.value = textInputContentEl.value.replace(/[\r\n]+/g, '');
+    }
+    updateTextPreview();
+});
 document.getElementById('textFontSize').addEventListener('input', updateTextPreview);
 document.getElementById('textSimplifyInput').addEventListener('input', updateTextPreview);
 const textFillCheckboxEl = document.getElementById('textFillCheckbox');
@@ -77,13 +154,15 @@ document.getElementById('textCreateBtn').addEventListener('click', convertTextTo
 
 function clearTextState() {
     textToolState.active = false;
+    textToolState.manualHeight = 0;
+    textToolState.lastRequiredHeight = 0;
     document.getElementById('textInputContent').value = '';
     previewTextLines = [];
     previewTextQuads = [];
 }
 
 function updateTextPreview() {
-    if (!textToolState.active || !currentOpentypeFont) {
+    if (!textToolState.active || isWTTextMode() || !currentOpentypeFont) {
         previewTextLines = [];
         previewTextQuads = [];
         return;
@@ -96,7 +175,7 @@ function updateTextPreview() {
     
     const isFilled = document.getElementById('textFillCheckbox') && document.getElementById('textFillCheckbox').checked;
 
-    if (!text || isNaN(fontSize)) {
+    if (isNaN(fontSize)) {
         previewTextLines = [];
         previewTextQuads = [];
         return;
@@ -105,6 +184,14 @@ function updateTextPreview() {
     const scaledFontSize = fontSize * 0.01;
     const scale = (1 / currentOpentypeFont.unitsPerEm) * scaledFontSize;
     const lineHeight = (currentOpentypeFont.tables.os2.sTypoAscender - currentOpentypeFont.tables.os2.sTypoDescender) * scale * 1.2;
+
+    if (!text) {
+        previewTextLines = [];
+        previewTextQuads = [];
+        textToolState.lastRequiredHeight = Math.max(0.01, lineHeight);
+        textToolState.rect.h = Math.max(textToolState.lastRequiredHeight, textToolState.manualHeight || 0);
+        return;
+    }
 
     const paragraphs = text.split('\n');
     const wrappedLines = [];
@@ -127,10 +214,9 @@ function updateTextPreview() {
         wrappedLines.push(currentLine);
     });
 
-    const requiredHeight = wrappedLines.length * lineHeight;
-    if (requiredHeight > textToolState.rect.h) {
-        textToolState.rect.h = requiredHeight;
-    }
+    const requiredHeight = Math.max(0.01, wrappedLines.length * lineHeight);
+    textToolState.lastRequiredHeight = requiredHeight;
+    textToolState.rect.h = Math.max(requiredHeight, textToolState.manualHeight || 0);
 
     previewTextLines = [];
     previewTextQuads = [];
@@ -479,12 +565,42 @@ function convertTextToLines() {
         if (typeof notifyLayerLocked === 'function') notifyLayerLocked();
         return;
     }
+    const curLayer = (typeof getActiveLayerId === 'function') ? getActiveLayerId() : 1;
+
+    if (isWTTextMode()) {
+        const text = document.getElementById('textInputContent').value.replace(/[\r\n]+/g, '');
+        const sizeVal = parseFloat(document.getElementById('textFontSize').value);
+        if (!text || isNaN(sizeVal) || sizeVal <= 0) return;
+
+        const objIdStr = nextId().toString();
+        const object = {
+            name: (typeof lang !== 'undefined' && lang.textObj ? lang.textObj : "Текст") + " " + objIdStr,
+            type: "text",
+            text: text,
+            pos: {
+                x: Math.round(textToolState.rect.x * 1000000) / 1000000,
+                y: Math.round(textToolState.rect.y * 1000000) / 1000000
+            },
+            size: sizeVal,
+            align: 0,
+            move: false,
+            color: getWTTextColor(),
+            highlight: false,
+            selected: false,
+            layer: curLayer
+        };
+        objects.set(objIdStr, object);
+        pushEvent("add", { id: objIdStr, object: object });
+        refreshObjectsList(true);
+        clearTextState();
+        return;
+    }
+
     const isFilled = document.getElementById('textFillCheckbox') && document.getElementById('textFillCheckbox').checked;
     if (!isFilled && previewTextLines.length === 0) return;
     if (isFilled && previewTextQuads.length === 0) return;
 
     let newObjects = [];
-    const curLayer = (typeof getActiveLayerId === 'function') ? getActiveLayerId() : 1;
     
     if (isFilled) {
         previewTextQuads.forEach(q => {
@@ -527,7 +643,12 @@ function convertTextToLines() {
 }
 
 window.addEventListener('load', () => {
-    if (fontSelector && fontSelector.value && fontSelector.value !== "custom") {
+    updateTextToolUI();
+    if (document.fonts && document.fonts.load) {
+        document.fonts.load('16px WTPTSans').catch(() => {});
+        document.fonts.load('16px WTSymbols', '\u2577\u252A').catch(() => {});
+    }
+    if (fontSelector && fontSelector.value && fontSelector.value !== "custom" && fontSelector.value !== "wt_text") {
         if(customFontDiv) customFontDiv.style.display = "none";
         loadExternalFont(fontSelector.value);
     }

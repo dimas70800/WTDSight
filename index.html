@@ -521,6 +521,8 @@
                                             style="width: 60px; height: 60px; background: var(--input-bg); border-color: transparent; font-size: 22px; line-height: 1;"><img src="images/linesTool.svg" style="height: 100%; width: 100%;"></button>
                                         <button id="vectorizeModeQuadsBtn" onclick="setVectorizeMode('quads')"
                                             style="width: 60px; height: 60px; background: transparent; border: 1px solid var(--border-col); font-size: 22px; line-height: 1;"><img src="images/quadsTool.svg" style="height: 100%; width: 100%;"></button>
+                                        <button id="vectorizeModeTextColorBtn" onclick="setVectorizeMode('textColor')"
+                                            style="width: 60px; height: 60px; background: transparent; border: 1px solid var(--border-col); font-size: 22px; line-height: 1;"><img src="images/textColorTool.svg" style="height: 100%; width: 100%;"></button>
                                     </div>
                                 </div>
 
@@ -637,6 +639,29 @@
                                     </div>
                                 </div>
 
+                                <div id="vectorizeTextColorSettings" class="vectorize-section" style="display: none;">
+                                    <div
+                                        style="display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 12px;">
+                                        <span id="vectorizeTextColorMaxLabel">Лимит точек:</span>
+                                        <span><span id="vectorizeTextColorTargetVal">4000</span> / <span
+                                                id="vectorizeTextColorMaxCount">8000</span></span>
+                                    </div>
+                                    <input type="range" id="vectorizeTextColorTarget" min="100" max="8000" step="50"
+                                        value="4000">
+
+                                    <div style="margin: 8px 0 4px; font-size: 12px;">
+                                        <div style="margin-bottom: 5px;">
+                                            <span id="vectorizeTextColorDetailLabel">Проработка деталей:</span>
+                                        </div>
+                                        <div style="display: flex; align-items: center; gap: 10px;">
+                                            <input type="range" id="vectorizeTextColorDetail" min="0.1" max="2.5" step="0.1"
+                                                value="1.0">
+                                            <input type="number" id="vectorizeTextColorDetailNumber" min="0.1" max="2.5" step="0.1"
+                                                value="1.0" style="width: 60px;">
+                                        </div>
+                                    </div>
+                                </div>
+
                                 <div class="vectorize-section">
                                     <div style="display: flex; gap: 8px; justify-content: center; flex-wrap: wrap;">
                                         <button id="vectorizeProcessBtn"
@@ -711,10 +736,12 @@
                                     <select id="fontSelector" style="width: 100%; margin-top: 5px; margin-bottom: 5px;">
                                         <option value="custom" id="customFontLabel">Свой шрифт...</option>
                                         <option value="fonts/Times-New-Roman.ttf" selected>Times New Roman</option>
+                                        <option value="wt_text" id="wtFontOption">War Thunder</option>
                                         <option value="fonts/Pixel.ttf">Pixel</option>
                                         <option value="fonts/Minecraft.ttf">Minecraft</option>
                                         <option value="fonts/RubikMonoOne-Regular.ttf">RubikMonoOne</option>
                                         <option value="fonts/MonsieurLaDoulaise.ttf">MonsieurLaDoulaise</option>
+                                        <option value="fonts/PTSans-Regular.ttf">PT Sans</option>
                                         <option value="fonts/Roboto-Regular.ttf">Roboto</option>
                                     </select>
                                 </div>
@@ -733,20 +760,48 @@
                                         style="width: 100%; margin-top: 5px; resize: vertical; background: var(--input-bg); color: var(--text-white); border: 1px solid var(--border-col); padding: 5px; border-radius: 6px;"></textarea>
                                 </div>
 
+                                <div class="panel-with-elem collapsed" id="wtSpecialSymbolsPanel" style="display: none;">
+                                    <div class="layers-header" onclick="toggleWTSymbolsCollapse(event)">
+                                        <span id="wtSpecialSymbolsTitle" style="font-weight: bold; text-align: left; font-size: 13px;">Специальные символы</span>
+                                        <button id="wtSymbolsCollapseBtn" type="button" class="layer-square-btn" onclick="toggleWTSymbolsCollapse(event)">
+                                            <img src="images/chevronDown.svg" class="layers-collapse-icon" style="width: 14px; height: 14px; pointer-events: none;">
+                                        </button>
+                                    </div>
+                                    <div id="wtSymbolsBody" class="wt-symbols-body">
+                                        <div id="wtSymbolsGrid" class="wt-symbols-grid">
+                                            <button type="button" class="wt-symbol-btn" data-insert="&#x2512;" title="Круг (U+2512 → U+2577)">
+                                                <span class="wt-symbol-glyph">&#x2577;</span>
+                                            </button>
+                                            <button type="button" class="wt-symbol-btn" data-insert="&#x252A;" title="Горизонтальная полоса (U+252A)">
+                                                <span class="wt-symbol-glyph">&#x252A;</span>
+                                            </button>
+                                            <button type="button" class="wt-symbol-btn" data-insert="&#x2503;" title="Вертикальная полоса (U+2503)">
+                                                <span class="wt-symbol-glyph">&#x2503;</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+
                                 <div
                                     style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px;">
                                     <span id="fontSizeLabel">Размер шрифта:</span>
-                                    <input type="number" id="textFontSize" step="1" min="0" value="6"
+                                    <input type="number" id="textFontSize" step="any" min="0.001" value="6"
                                         style="width: 5em">
                                 </div>
 
-                                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                                <label id="textFillContainer" style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
                                     <input type="checkbox" id="textFillCheckbox" style="transform: scale(1.2);"
                                         onchange="updateTextPreview()">
                                     <span id="textFillLabel">Заливка</span>
                                 </label>
 
-                                <div style="display: flex; flex-direction: column; gap: 5px;">
+                                <div id="textColorContainer" style="display: none; justify-content: space-between; align-items: center; gap: 8px;">
+                                    <span id="textColorLabel">Цвет текста</span>
+                                    <input type="color" id="textColorInput" value="#000000"
+                                        style="width: 44px; height: 28px; padding: 0; border: 1px solid var(--border-col); border-radius: 4px; background: transparent; cursor: pointer;">
+                                </div>
+
+                                <div id="textSimplifyContainer" style="display: flex; flex-direction: column; gap: 5px;">
                                     <span id="simplifyLabel">Упрощение</span>
                                     <input type="range" id="textSimplifyInput" min="1" max="50" value="0">
                                 </div>
@@ -1452,6 +1507,19 @@
         </button>
         <button type="button" class="ctx-menu-item" data-action="delete">
             <span class="ctx-menu-label" id="ctxDelete">Удалить</span>
+        </button>
+        <div class="ctx-menu-separator" id="ctxZOrderSep"></div>
+        <button type="button" class="ctx-menu-item" data-action="bringToFront">
+            <span class="ctx-menu-label" id="ctxBringToFront">На передний план</span>
+        </button>
+        <button type="button" class="ctx-menu-item" data-action="bringForward">
+            <span class="ctx-menu-label" id="ctxBringForward">На уровень выше</span>
+        </button>
+        <button type="button" class="ctx-menu-item" data-action="sendBackward">
+            <span class="ctx-menu-label" id="ctxSendBackward">На уровень ниже</span>
+        </button>
+        <button type="button" class="ctx-menu-item" data-action="sendToBack">
+            <span class="ctx-menu-label" id="ctxSendToBack">На задний план</span>
         </button>
         <div class="ctx-menu-separator"></div>
         <button type="button" class="ctx-menu-item" data-action="undo">

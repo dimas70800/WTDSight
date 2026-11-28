@@ -618,30 +618,38 @@ function drawPreview() {
     pCtx.strokeStyle = previewColor;
     pCtx.lineJoin = "round";
 
-    for (const [id, object] of objects) {
-        const layerId = object.layer || 1;
-        if (typeof isLayerVisible === 'function' && !isLayerVisible(layerId)) continue;
-        if (object.type === "line") {
-            const from = sightToPreview(object.start);
-            const to = sightToPreview(object.end);
+    for (let pass = 0; pass < 3; pass++) {
+        const passType = pass === 0 ? "line" : (pass === 1 ? "text" : "quad");
+        for (const [id, object] of objects) {
+            if (!object || object.type !== passType) continue;
+            const layerId = object.layer || 1;
+            if (typeof isLayerVisible === 'function' && !isLayerVisible(layerId)) continue;
+            if (passType === "line") {
+                const from = sightToPreview(object.start);
+                const to = sightToPreview(object.end);
 
-            pCtx.beginPath();
-            pCtx.moveTo(from.x, from.y);
-            pCtx.lineTo(to.x, to.y);
-            pCtx.stroke();
-        } else if (object.type === "quad") {
-            const p1 = sightToPreview(object.pos1);
-            const p2 = sightToPreview(object.pos2);
-            const p3 = sightToPreview(object.pos3);
-            const p4 = sightToPreview(object.pos4);
+                pCtx.beginPath();
+                pCtx.moveTo(from.x, from.y);
+                pCtx.lineTo(to.x, to.y);
+                pCtx.stroke();
+            } else if (passType === "quad") {
+                const p1 = sightToPreview(object.pos1);
+                const p2 = sightToPreview(object.pos2);
+                const p3 = sightToPreview(object.pos3);
+                const p4 = sightToPreview(object.pos4);
 
-            pCtx.beginPath();
-            pCtx.moveTo(p1.x, p1.y);
-            pCtx.lineTo(p2.x, p2.y);
-            pCtx.lineTo(p3.x, p3.y);
-            pCtx.lineTo(p4.x, p4.y);
-            pCtx.closePath();
-            pCtx.fill();
+                pCtx.beginPath();
+                pCtx.moveTo(p1.x, p1.y);
+                pCtx.lineTo(p2.x, p2.y);
+                pCtx.lineTo(p3.x, p3.y);
+                pCtx.lineTo(p4.x, p4.y);
+                pCtx.closePath();
+                pCtx.fill();
+            } else if (passType === "text" && typeof drawWTTextOnContext === 'function') {
+                const tPos = sightToPreview(object.pos);
+                const tColor = typeof formatWTTextColor === 'function' ? formatWTTextColor(object.color, 1) : previewColor;
+                drawWTTextOnContext(pCtx, object.text, object.size, object.align, tPos, baseScale, tColor);
+            }
         }
     }
 }

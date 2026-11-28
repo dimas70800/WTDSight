@@ -53,6 +53,494 @@ let transformState = {
     boxStartCy: 0
 };
 
+const WT_TEXT_SIZE_SCALE = 0.018;
+const WT_TEXT_BASELINE_OFFSET = 0.43;
+const WT_TEXT_CAP_HEIGHT_EM = 0.711;
+const WT_TEXT_LETTER_SPACING_EM = -0.04;
+const WT_TEXT_X_OFFSET_EM = 0.018;
+const WT_SYMBOL_CIRCLE_SCALE = 0.96;
+const WT_SYMBOL_CIRCLE_RADIUS_EM = 0.36816 * WT_SYMBOL_CIRCLE_SCALE;
+
+function drawScaledWTCircle(targetCtx, x, y, fontSizePx, withStroke) {
+    targetCtx.beginPath();
+    targetCtx.arc(x + 0.49885 * fontSizePx, y - 0.35550 * fontSizePx, WT_SYMBOL_CIRCLE_RADIUS_EM * fontSizePx, 0, Math.PI * 2);
+    if (withStroke) targetCtx.stroke();
+    targetCtx.fill();
+}
+
+function drawWTHorzBar(targetCtx, x, y, fontSizePx, withStroke) {
+    const rx = x + 0.09033 * fontSizePx;
+    const ry = y - 0.48242 * fontSizePx;
+    const rw = 0.72363 * fontSizePx;
+    const rh = 0.23291 * fontSizePx;
+    if (withStroke) targetCtx.strokeRect(rx, ry, rw, rh);
+    targetCtx.fillRect(rx, ry, rw, rh);
+}
+
+const SUPPORTS_CTX_LETTER_SPACING = typeof ctx.letterSpacing === 'string';
+const wtCharEmCache = new Map();
+const wtLineLayoutCache = new Map();
+const WT_LINE_CACHE_LIMIT = 20000;
+
+let staticSceneVersion = 0;
+let staticSceneCanvas = null;
+let staticSceneCtx = null;
+let staticCacheBaseKey = "";
+let staticCacheScale = 0;
+let staticCacheScreenPos = { x: 0, y: 0 };
+let staticCachePadX = 0;
+let staticCachePadY = 0;
+
+function invalidateStaticSceneCache() {
+    staticSceneVersion++;
+}
+window.invalidateStaticSceneCache = invalidateStaticSceneCache;
+
+function hookRenderCacheOnObjects(objsMap) {
+    if (!objsMap || objsMap.__renderCacheHooked) return;
+    const origSet = objsMap.set.bind(objsMap);
+    const origDelete = objsMap.delete.bind(objsMap);
+    const origClear = objsMap.clear.bind(objsMap);
+    objsMap.set = function (k, v) {
+        invalidateStaticSceneCache();
+        return origSet(k, v);
+    };
+    objsMap.delete = function (k) {
+        invalidateStaticSceneCache();
+        return origDelete(k);
+    };
+    objsMap.clear = function () {
+        invalidateStaticSceneCache();
+        return origClear();
+    };
+    objsMap.__renderCacheHooked = true;
+}
+
+if (typeof objects !== 'undefined') {
+    hookRenderCacheOnObjects(objects);
+}
+
+let zoomIdleUntil = 0;
+function markZoomActivity() {
+    zoomIdleUntil = performance.now() + 220;
+}
+
+const WT_ATLAS_MIPS = [8, 16, 24, 32, 48, 64];
+const WT_ATLAS_SIZE = 2048;
+const WT_MAX_ATLAS_PAGES = 4;
+const wtGlyphAtlasPages = [];
+const wtGlyphAtlasMap = new Map();
+let wtAtlasNeedsReset = false;
+
+let cachedOrderedSig = "";
+let cachedOrderedObjects = null;
+
+const wtFontStrCache = new Map();
+const wtSpacingStrCache = new Map();
+const wtColorStrCache = new Map();
+const wtColorIntCache = new Map();
+
+function getWTFontStr(fontSizePx) {
+    let s = wtFontStrCache.get(fontSizePx);
+    if (s === undefined) {
+        s = `${fontSizePx}px WTPTSans, WTSymbols, "PT Sans", sans-serif`;
+        if (wtFontStrCache.size >= 4096) wtFontStrCache.clear();
+        wtFontStrCache.set(fontSizePx, s);
+    }
+    return s;
+}
+
+function getWTSpacingStr(spacingPx) {
+    let s = wtSpacingStrCache.get(spacingPx);
+    if (s === undefined) {
+        s = `${spacingPx}px`;
+        if (wtSpacingStrCache.size >= 4096) wtSpacingStrCache.clear();
+        wtSpacingStrCache.set(spacingPx, s);
+    }
+    return s;
+}
+
+function resetWTGlyphAtlas() {
+    wtGlyphAtlasMap.clear();
+    wtAtlasNeedsReset = false;
+    for (let i = 0; i < wtGlyphAtlasPages.length; i++) {
+        const p = wtGlyphAtlasPages[i];
+        p.x = 1;
+        p.y = 1;
+        p.rowH = 0;
+        p.ctx.clearRect(0, 0, WT_ATLAS_SIZE, WT_ATLAS_SIZE);
+    }
+}
+
+function createWTGlyphAtlasPage() {
+    const c = document.createElement('canvas');
+    c.width = WT_ATLAS_SIZE;
+    c.height = WT_ATLAS_SIZE;
+    const p = { canvas: c, ctx: c.getContext('2d'), x: 1, y: 1, rowH: 0 };
+    wtGlyphAtlasPages.push(p);
+    return p;
+}
+
+function getWTGlyphAtlasMip(fontSizePx) {
+    for (let i = 0; i < WT_ATLAS_MIPS.length; i++) {
+        if (WT_ATLAS_MIPS[i] >= fontSizePx) return WT_ATLAS_MIPS[i];
+    }
+    return 0;
+}
+
+function getWTGlyphAtlasEntry(ch, mipPx, fillCol) {
+    if (!ch || !ch.trim()) return null;
+    const key = `${fillCol}|${mipPx}|${ch}`;
+    const cached = wtGlyphAtlasMap.get(key);
+    if (cached !== undefined) return cached;
+
+    let page = wtGlyphAtlasPages.length > 0 ? wtGlyphAtlasPages[wtGlyphAtlasPages.length - 1] : createWTGlyphAtlasPage();
+
+    page.ctx.font = getWTFontStr(mipPx);
+    page.ctx.textBaseline = 'alphabetic';
+    page.ctx.textAlign = 'left';
+    if (SUPPORTS_CTX_LETTER_SPACING) page.ctx.letterSpacing = '0px';
+
+    const m = page.ctx.measureText(ch);
+    const pad = 2;
+    const left = Number.isFinite(m.actualBoundingBoxLeft) ? Math.ceil(Math.max(0, m.actualBoundingBoxLeft)) : Math.ceil(mipPx * 0.2);
+    const right = Number.isFinite(m.actualBoundingBoxRight) ? Math.ceil(Math.max(0, m.actualBoundingBoxRight)) : Math.ceil(Math.max(m.width, mipPx * 0.8));
+    const asc = Number.isFinite(m.actualBoundingBoxAscent) ? Math.ceil(Math.max(0, m.actualBoundingBoxAscent)) : Math.ceil(mipPx * 1.1);
+    const desc = Number.isFinite(m.actualBoundingBoxDescent) ? Math.ceil(Math.max(0, m.actualBoundingBoxDescent)) : Math.ceil(mipPx * 0.4);
+
+    const ox = left + pad;
+    const oy = asc + pad;
+    const w = ox + right + pad;
+    const h = oy + desc + pad;
+
+    if (w <= pad * 2 || h <= pad * 2) {
+        wtGlyphAtlasMap.set(key, null);
+        return null;
+    }
+
+    if (page.x + w + 1 > WT_ATLAS_SIZE) {
+        page.x = 1;
+        page.y += page.rowH + 1;
+        page.rowH = 0;
+    }
+    if (page.y + h + 1 > WT_ATLAS_SIZE) {
+        if (wtGlyphAtlasPages.length < WT_MAX_ATLAS_PAGES) {
+            page = createWTGlyphAtlasPage();
+            page.ctx.font = getWTFontStr(mipPx);
+            page.ctx.textBaseline = 'alphabetic';
+            page.ctx.textAlign = 'left';
+            if (SUPPORTS_CTX_LETTER_SPACING) page.ctx.letterSpacing = '0px';
+        } else {
+            wtAtlasNeedsReset = true;
+            return undefined;
+        }
+    }
+
+    const slotX = page.x;
+    const slotY = page.y;
+    page.x += w + 1;
+    if (h > page.rowH) page.rowH = h;
+
+    page.ctx.fillStyle = fillCol;
+    page.ctx.fillText(ch, slotX + ox, slotY + oy);
+
+    const entry = { canvas: page.canvas, x: slotX, y: slotY, w, h, ox, oy };
+    wtGlyphAtlasMap.set(key, entry);
+    return entry;
+}
+
+if (typeof document !== 'undefined' && document.fonts) {
+    const clearWTFontCaches = () => {
+        wtLayoutEpoch++;
+        wtCharEmCache.clear();
+        wtLineLayoutCache.clear();
+        resetWTGlyphAtlas();
+        if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
+    };
+    if (document.fonts.ready) document.fonts.ready.then(clearWTFontCaches).catch(() => {});
+    if (document.fonts.addEventListener) {
+        document.fonts.addEventListener('loadingdone', () => {
+            clearWTFontCaches();
+            if (typeof drawStuff === 'function') drawStuff();
+        });
+    }
+}
+
+function formatWTTextColor(colorObj, opacityMult = 1) {
+    const c = colorObj || { r: 255, g: 255, b: 255, a: 255 };
+    return `rgba(${c.r}, ${c.g}, ${c.b}, ${(c.a / 255) * opacityMult})`;
+}
+
+function getCachedWTColor(obj, opacityMult) {
+    const c = obj.color || { r: 255, g: 255, b: 255, a: 255 };
+    if (opacityMult === 1) {
+        const ikey = (((c.r & 255) << 24) | ((c.g & 255) << 16) | ((c.b & 255) << 8) | (c.a & 255)) >>> 0;
+        let str = wtColorIntCache.get(ikey);
+        if (str === undefined) {
+            str = `rgba(${c.r}, ${c.g}, ${c.b}, ${c.a / 255})`;
+            if (wtColorIntCache.size >= 1024) wtColorIntCache.clear();
+            wtColorIntCache.set(ikey, str);
+        }
+        return str;
+    }
+    const key = `${c.r},${c.g},${c.b},${c.a},${opacityMult}`;
+    let str = wtColorStrCache.get(key);
+    if (str === undefined) {
+        str = `rgba(${c.r}, ${c.g}, ${c.b}, ${(c.a / 255) * opacityMult})`;
+        if (wtColorStrCache.size >= 1024) wtColorStrCache.clear();
+        wtColorStrCache.set(key, str);
+    }
+    return str;
+}
+
+let wtLayoutEpoch = 0;
+
+function getWTObjectMeta(obj) {
+    let meta = obj._wtm;
+    if (meta && meta.text === obj.text && meta.epoch === wtLayoutEpoch) return meta;
+    const str = String(obj.text ?? '');
+    const hasNewline = str.indexOf('\n') !== -1;
+    const lines = hasNewline ? str.split('\n') : null;
+    let layout0 = null;
+    let lineLayouts = null;
+    let maxWidthEm = 0;
+    if (!hasNewline) {
+        layout0 = measureWTLineEm(str);
+        maxWidthEm = layout0.totalEmWidth;
+    } else {
+        lineLayouts = new Array(lines.length);
+        for (let li = 0; li < lines.length; li++) {
+            const l = measureWTLineEm(lines[li]);
+            lineLayouts[li] = l;
+            if (l.totalEmWidth > maxWidthEm) maxWidthEm = l.totalEmWidth;
+        }
+    }
+    const nextMeta = { epoch: wtLayoutEpoch, text: obj.text, str, hasNewline, lines, layout0, lineLayouts, maxWidthEm, lineCount: hasNewline ? lines.length : 1 };
+    if (!meta) {
+        Object.defineProperty(obj, '_wtm', { value: nextMeta, enumerable: false, writable: true, configurable: true });
+    } else {
+        obj._wtm = nextMeta;
+    }
+    return nextMeta;
+}
+
+function mapWTDisplayText(str) {
+    return str.indexOf('\u2512') === -1 ? str : str.replace(/\u2512/g, '\u2577');
+}
+
+function measureWTLineEm(line) {
+    let cached = wtLineLayoutCache.get(line);
+    if (cached) return cached;
+
+    const dispLine = mapWTDisplayText(line);
+    const hasSymShift = dispLine.indexOf('\u2577') !== -1 || dispLine.indexOf('\u252A') !== -1;
+    const chars = Array.from(dispLine);
+    let result;
+    ctx.save();
+    ctx.font = '100px WTPTSans, WTSymbols, "PT Sans", sans-serif';
+    if (SUPPORTS_CTX_LETTER_SPACING) ctx.letterSpacing = '0px';
+
+    if (chars.length <= 1) {
+        result = { dispLine, hasSymShift, chars, emAdvances: null, totalEmWidth: ctx.measureText(dispLine).width / 100 };
+    } else {
+        const emAdvances = new Array(chars.length);
+        let sum = 0;
+        for (let i = 0; i < chars.length; i++) {
+            const ch = chars[i];
+            let adv = wtCharEmCache.get(ch);
+            if (adv === undefined) {
+                adv = ctx.measureText(ch).width / 100;
+                if (wtCharEmCache.size < 4096) wtCharEmCache.set(ch, adv);
+            }
+            emAdvances[i] = adv;
+            sum += adv;
+        }
+        const totalEmWidth = sum + (chars.length - 1) * WT_TEXT_LETTER_SPACING_EM;
+        result = { dispLine, hasSymShift, chars, emAdvances, totalEmWidth };
+    }
+    ctx.restore();
+
+    if (wtLineLayoutCache.size >= WT_LINE_CACHE_LIMIT) {
+        wtLineLayoutCache.clear();
+    }
+    wtLineLayoutCache.set(line, result);
+    return result;
+}
+
+function measureWTLine(targetCtx, line, fontSizePx) {
+    const layout = measureWTLineEm(line);
+    if (layout.chars.length <= 1) {
+        return { dispLine: layout.dispLine, hasSymShift: layout.hasSymShift, chars: layout.chars, advances: null, spacingPx: 0, totalWidth: layout.totalEmWidth * fontSizePx };
+    }
+    const spacingPx = fontSizePx * WT_TEXT_LETTER_SPACING_EM;
+    return {
+        dispLine: layout.dispLine,
+        hasSymShift: layout.hasSymShift,
+        chars: layout.chars,
+        emAdvances: layout.emAdvances,
+        spacingPx,
+        totalWidth: layout.totalEmWidth * fontSizePx
+    };
+}
+
+function getWTTextMetrics(textStr, sizeVal, alignVal, pos) {
+    const safeSize = (typeof sizeVal === 'number' && sizeVal > 0) ? sizeVal : 10;
+    const fontSizeSight = safeSize * WT_TEXT_SIZE_SCALE;
+    const lineHeightSight = fontSizeSight * 1.15;
+    const str = String(textStr ?? '');
+    const lines = str.indexOf('\n') === -1 ? [str] : str.split('\n');
+
+    let maxWidthEm = 0;
+    for (let i = 0; i < lines.length; i++) {
+        const w = measureWTLineEm(lines[i]).totalEmWidth;
+        if (w > maxWidthEm) maxWidthEm = w;
+    }
+
+    const maxWidthSight = Math.max(fontSizeSight * 0.4, maxWidthEm * fontSizeSight);
+    const halfMultiSpan = ((lines.length - 1) * lineHeightSight) / 2;
+    const xOffSight = WT_TEXT_X_OFFSET_EM * fontSizeSight;
+
+    let minX, maxX;
+    if (alignVal === 1) {
+        minX = pos.x + xOffSight;
+        maxX = pos.x + xOffSight + maxWidthSight;
+    } else if (alignVal === -1) {
+        minX = pos.x + xOffSight - maxWidthSight;
+        maxX = pos.x + xOffSight;
+    } else {
+        minX = pos.x + xOffSight - maxWidthSight / 2;
+        maxX = pos.x + xOffSight + maxWidthSight / 2;
+    }
+
+    return {
+        minX,
+        maxX,
+        minY: pos.y + (WT_TEXT_BASELINE_OFFSET - WT_TEXT_CAP_HEIGHT_EM) * fontSizeSight - halfMultiSpan,
+        maxY: pos.y + WT_TEXT_BASELINE_OFFSET * fontSizeSight + halfMultiSpan,
+        lines,
+        fontSizeSight,
+        lineHeightSight
+    };
+}
+
+function getTextBoundingBox(obj) {
+    return getWTTextMetrics(obj.text, obj.size, obj.align, obj.pos);
+}
+
+function getWTTextHitDistSqr(mouse, obj) {
+    if (obj.text === '\u2512' || obj.text === '\u2577' || obj.text === '\u252A') {
+        const safeSize = (typeof obj.size === 'number' && obj.size > 0) ? obj.size : 10;
+        const fs = safeSize * WT_TEXT_SIZE_SCALE;
+        const alignVal = obj.align || 0;
+        const xAnchor = obj.pos.x + WT_TEXT_X_OFFSET_EM * fs;
+        const wSight = measureWTLineEm(obj.text).totalEmWidth * fs;
+        const x0 = alignVal === 1 ? xAnchor : (alignVal === -1 ? xAnchor - wSight : xAnchor - wSight * 0.5);
+        const baselineY = obj.pos.y + WT_TEXT_BASELINE_OFFSET * fs;
+        if (obj.text === '\u252A') {
+            const minX = x0 + 0.09033 * fs, maxX = minX + 0.72363 * fs;
+            const minY = baselineY - 0.48242 * fs, maxY = minY + 0.23291 * fs;
+            const dx = Math.max(minX - mouse.x, 0, mouse.x - maxX);
+            const dy = Math.max(minY - mouse.y, 0, mouse.y - maxY);
+            return dx * dx + dy * dy;
+        }
+        const d = Math.hypot(mouse.x - (x0 + 0.49885 * fs), mouse.y - (baselineY - 0.35550 * fs)) - WT_SYMBOL_CIRCLE_RADIUS_EM * fs;
+        return d <= 0 ? 0 : d * d;
+    }
+    const box = getTextBoundingBox(obj);
+    const dx = Math.max(box.minX - mouse.x, 0, mouse.x - box.maxX);
+    const dy = Math.max(box.minY - mouse.y, 0, mouse.y - box.maxY);
+    return dx * dx + dy * dy;
+}
+
+function getWTTextPaddedBox(metrics) {
+    const pad = Math.max(0.015, metrics.fontSizeSight * 0.14);
+    return {
+        minX: metrics.minX - pad,
+        minY: metrics.minY - pad,
+        maxX: metrics.maxX + pad,
+        maxY: metrics.maxY + pad
+    };
+}
+
+function drawWTTextDashedBox(targetCtx, boxSight, strokeColor, lineWidthPx) {
+    const tl = v2disposSight2v2canvas({ x: boxSight.minX, y: boxSight.minY });
+    const br = v2disposSight2v2canvas({ x: boxSight.maxX, y: boxSight.maxY });
+    targetCtx.save();
+    targetCtx.strokeStyle = strokeColor;
+    targetCtx.lineWidth = lineWidthPx;
+    targetCtx.setLineDash([5, 5]);
+    targetCtx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+    targetCtx.setLineDash([]);
+    targetCtx.restore();
+}
+
+function drawWTTextOnContext(targetCtx, textStr, sizeVal, alignVal, canvasPos, scalePxPerSight, fillStyle, outlineStyle = null, outlineWidth = 0) {
+    const safeSize = (typeof sizeVal === 'number' && sizeVal > 0) ? sizeVal : 10;
+    const fontSizePx = safeSize * WT_TEXT_SIZE_SCALE * scalePxPerSight;
+    const lineHeightPx = fontSizePx * 1.15;
+    const str = String(textStr ?? '');
+    const lines = str.indexOf('\n') === -1 ? [str] : str.split('\n');
+
+    targetCtx.save();
+    targetCtx.font = `${fontSizePx}px WTPTSans, WTSymbols, "PT Sans", sans-serif`;
+    targetCtx.textBaseline = 'alphabetic';
+    targetCtx.textAlign = 'left';
+
+    const startBaselineY = canvasPos.y + WT_TEXT_BASELINE_OFFSET * fontSizePx - ((lines.length - 1) * lineHeightPx) / 2;
+    const baseCanvasX = canvasPos.x + WT_TEXT_X_OFFSET_EM * fontSizePx;
+    for (let i = 0; i < lines.length; i++) {
+        const y = startBaselineY + i * lineHeightPx;
+        const measured = measureWTLine(targetCtx, lines[i], fontSizePx);
+        let x = alignVal === 1 ? baseCanvasX : (alignVal === -1 ? baseCanvasX - measured.totalWidth : baseCanvasX - measured.totalWidth / 2);
+
+        if (!measured.hasSymShift && (measured.chars.length <= 1 || SUPPORTS_CTX_LETTER_SPACING)) {
+            if (SUPPORTS_CTX_LETTER_SPACING) {
+                targetCtx.letterSpacing = measured.chars.length <= 1 ? '0px' : `${measured.spacingPx}px`;
+            }
+            if (outlineStyle) {
+                targetCtx.strokeStyle = outlineStyle;
+                targetCtx.lineWidth = outlineWidth;
+                targetCtx.lineJoin = 'round';
+                targetCtx.strokeText(measured.dispLine, x, y);
+            }
+            targetCtx.fillStyle = fillStyle;
+            targetCtx.fillText(measured.dispLine, x, y);
+        } else {
+            if (SUPPORTS_CTX_LETTER_SPACING) targetCtx.letterSpacing = '0px';
+            for (let j = 0; j < measured.chars.length; j++) {
+                const ch = measured.chars[j];
+                if (outlineStyle) {
+                    targetCtx.strokeStyle = outlineStyle;
+                    targetCtx.lineWidth = outlineWidth;
+                    targetCtx.lineJoin = 'round';
+                }
+                targetCtx.fillStyle = fillStyle;
+                if (ch === '\u2577') {
+                    drawScaledWTCircle(targetCtx, x, y, fontSizePx, !!outlineStyle);
+                } else if (ch === '\u252A') {
+                    drawWTHorzBar(targetCtx, x, y, fontSizePx, !!outlineStyle);
+                } else {
+                    if (outlineStyle) targetCtx.strokeText(ch, x, y);
+                    targetCtx.fillText(ch, x, y);
+                }
+                if (j + 1 < measured.chars.length) {
+                    x += measured.emAdvances[j] * fontSizePx + measured.spacingPx;
+                }
+            }
+        }
+    }
+    targetCtx.restore();
+}
+
+function isSelectionTextOnly() {
+    if (selectedObjectsSet.size === 0) return false;
+    for (const id of selectedObjectsSet) {
+        const obj = objects.get(id);
+        if (obj && obj.type !== 'text') return false;
+    }
+    return true;
+}
+
 function updateTransformBoxFromSelection() {
     if (selectedObjectsSet.size === 0) {
         transformState.box = null;
@@ -63,7 +551,15 @@ function updateTransformBoxFromSelection() {
     for (const id of selectedObjectsSet) {
         const obj = objects.get(id);
         if (!obj) continue;
-        const pts = obj.type === 'line' ? [obj.start, obj.end] : [obj.pos1, obj.pos2, obj.pos3, obj.pos4];
+        let pts;
+        if (obj.type === 'line') {
+            pts = [obj.start, obj.end];
+        } else if (obj.type === 'text') {
+            const tb = selectedObjectsSet.size === 1 ? getWTTextPaddedBox(getTextBoundingBox(obj)) : getTextBoundingBox(obj);
+            pts = [{ x: tb.minX, y: tb.minY }, { x: tb.maxX, y: tb.maxY }];
+        } else {
+            pts = [obj.pos1, obj.pos2, obj.pos3, obj.pos4];
+        }
         for (let p of pts) {
             if (p.x < minX) minX = p.x;
             if (p.y < minY) minY = p.y;
@@ -81,12 +577,24 @@ function updateTransformBoxFromSelection() {
     transformState.selectedIdsHash = Array.from(selectedObjectsSet).sort().join(',');
 }
 
-function getTransformHandles(box) {
+function getWTBoxFromTextObj(obj) {
+    const tb = getWTTextPaddedBox(getTextBoundingBox(obj));
+    const w = Math.max(tb.maxX - tb.minX, 0.01);
+    const h = Math.max(tb.maxY - tb.minY, 0.01);
+    return { cx: tb.minX + w / 2, cy: tb.minY + h / 2, w: w, h: h, angle: 0 };
+}
+
+function getTransformHandles(box, includeRotate = true, cornersOnly = false) {
     if (!box) return [];
     const { cx, cy, w, h, angle } = box;
     const cos = Math.cos(angle), sin = Math.sin(angle);
 
-    const localPts = {
+    const localPts = cornersOnly ? {
+        scale_tl: { x: -w / 2, y: -h / 2 },
+        scale_tr: { x: w / 2, y: -h / 2 },
+        scale_br: { x: w / 2, y: h / 2 },
+        scale_bl: { x: -w / 2, y: h / 2 }
+    } : {
         scale_tl: { x: -w / 2, y: -h / 2 },
         scale_t: { x: 0, y: -h / 2 },
         scale_tr: { x: w / 2, y: -h / 2 },
@@ -94,9 +602,11 @@ function getTransformHandles(box) {
         scale_br: { x: w / 2, y: h / 2 },
         scale_b: { x: 0, y: h / 2 },
         scale_bl: { x: -w / 2, y: h / 2 },
-        scale_l: { x: -w / 2, y: 0 },
-        rotate: { x: 0, y: -h / 2 - 30 / screenZoom / getBaseScale() }
+        scale_l: { x: -w / 2, y: 0 }
     };
+    if (includeRotate && !cornersOnly) {
+        localPts.rotate = { x: 0, y: -h / 2 - 30 / screenZoom / getBaseScale() };
+    }
 
     return Object.entries(localPts).map(([id, pt]) => ({
         id: id,
@@ -104,6 +614,55 @@ function getTransformHandles(box) {
     }));
 }
 
+function drawTransformHandleCircles(handles) {
+    if (!handles || handles.length === 0) return;
+    const normalRadius = getLineWidth(8);
+    const rotateRadius = getLineWidth(12);
+    ctx.save();
+    ctx.strokeStyle = "rgba(0, 120, 215, 0.8)";
+    ctx.fillStyle = "rgba(255, 255, 255, 1)";
+    ctx.lineWidth = getLineWidth(1.5);
+    for (const h of handles) {
+        const canvasPos = v2disposSight2v2canvas(h.p);
+        ctx.beginPath();
+        ctx.arc(canvasPos.x, canvasPos.y, h.id === 'rotate' ? rotateRadius : normalRadius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+function findHitTransformHandle(handles, clickWorld) {
+    const dpr = window.devicePixelRatio || 1;
+    const hitRadius = (8 * dpr) / screenZoom / getBaseScale();
+    return handles.find(h => {
+        const radiusMod = h.id === 'rotate' ? 1.8 : 1.5;
+        return Math.hypot(clickWorld.x - h.p.x, clickWorld.y - h.p.y) < hitRadius * radiusMod;
+    });
+}
+
+function startSelectionTransform(actionId, box, clickWorld, ids) {
+    transformState.active = true;
+    transformState.action = actionId;
+    transformState.box = box;
+    transformState.initialBox = JSON.parse(JSON.stringify(box));
+    transformState.initialMousePos = clickWorld;
+    transformState.startAngle = Math.atan2(clickWorld.y - box.cy, clickWorld.x - box.cx);
+    transformState.initialData = [];
+    for (const id of ids) {
+        const obj = objects.get(id);
+        if (obj) {
+            transformState.initialData.push({
+                id: id,
+                object: obj,
+                startData: getObjectMoveData(obj),
+                startUnpadded: obj.type === 'text' ? getTextBoundingBox(obj) : null
+            });
+        }
+    }
+}
+
+let dragging = false;
 let isDraggingSelected = false;
 let dragStartPos = null;
 let dragObjectsData = null;
@@ -272,6 +831,37 @@ function drawGrid() {
     const gridHalfWidth = 9 * gridSize;
     const gridHalfHeight = 5 * gridSize;
 
+    const scale = screenZoom * getBaseScale();
+    const halfW = canvas.width * 0.5;
+    const halfH = canvas.height * 0.5;
+    const invScale = 1 / scale;
+    let vMinX, vMaxX, vMinY, vMaxY;
+    if (globalVisualRotation === 0) {
+        vMinX = screenPos.x - halfW * invScale;
+        vMaxX = screenPos.x + halfW * invScale;
+        vMinY = screenPos.y - halfH * invScale;
+        vMaxY = screenPos.y + halfH * invScale;
+    } else {
+        const diagR = Math.hypot(halfW, halfH) * invScale;
+        vMinX = screenPos.x - diagR;
+        vMaxX = screenPos.x + diagR;
+        vMinY = screenPos.y - diagR;
+        vMaxY = screenPos.y + diagR;
+    }
+
+    const visX0 = Math.max(-gridHalfWidth, vMinX);
+    const visX1 = Math.min(gridHalfWidth, vMaxX);
+    const visY0 = Math.max(-gridHalfHeight, vMinY);
+    const visY1 = Math.min(gridHalfHeight, vMaxY);
+    if (visX1 < visX0 || visY1 < visY0) return;
+
+    const pxOriginX = halfW - screenPos.x * scale;
+    const pxOriginY = halfH - screenPos.y * scale;
+    const xFromPx = visX0 * scale + pxOriginX;
+    const xToPx = visX1 * scale + pxOriginX;
+    const yFromPx = visY0 * scale + pxOriginY;
+    const yToPx = visY1 * scale + pxOriginY;
+
     for (let z = 1; (0.5 * Math.pow(10, z - 1) < screenZoom) || (z === 1); z++) {
         const alpha = 0.25 * Math.pow(0.7, z - 1);
         const gridStep = gridSize * Math.pow(0.1, z - 1);
@@ -281,26 +871,23 @@ function drawGrid() {
 
         const stepsX = Math.round((gridHalfWidth * 2) / gridStep);
         const stepsY = Math.round((gridHalfHeight * 2) / gridStep);
+        const minI = Math.max(0, Math.floor((visY0 + gridHalfHeight) / gridStep));
+        const maxI = Math.min(stepsY, Math.ceil((visY1 + gridHalfHeight) / gridStep));
+        const minJ = Math.max(0, Math.floor((visX0 + gridHalfWidth) / gridStep));
+        const maxJ = Math.min(stepsX, Math.ceil((visX1 + gridHalfWidth) / gridStep));
 
-        for (let i = 0; i <= stepsY; i++) {
-            const y = -gridHalfHeight + i * gridStep;
-            const from = v2disposSight2v2canvas({ x: -gridHalfWidth, y: y });
-            const to = v2disposSight2v2canvas({ x: gridHalfWidth, y: y });
-
-            ctx.moveTo(from.x, from.y);
-            ctx.lineTo(to.x, to.y);
+        for (let i = minI; i <= maxI; i++) {
+            const yPx = (-gridHalfHeight + i * gridStep) * scale + pxOriginY;
+            ctx.moveTo(xFromPx, yPx);
+            ctx.lineTo(xToPx, yPx);
         }
 
-        for (let j = 0; j <= stepsX; j++) {
-            const x = -gridHalfWidth + j * gridStep;
-            const from = v2disposSight2v2canvas({ x: x, y: -gridHalfHeight });
-            const to = v2disposSight2v2canvas({ x: x, y: gridHalfHeight });
-
-            ctx.moveTo(from.x, from.y);
-            ctx.lineTo(to.x, to.y);
+        for (let j = minJ; j <= maxJ; j++) {
+            const xPx = (-gridHalfWidth + j * gridStep) * scale + pxOriginX;
+            ctx.moveTo(xPx, yFromPx);
+            ctx.lineTo(xPx, yToPx);
         }
 
-        ctx.closePath();
         ctx.stroke();
     }
 }
@@ -319,18 +906,14 @@ function massTransformPoint(point, x, y, r, sx, sy) {
 }
 
 function drawStuff() {
+    if (wtAtlasNeedsReset) resetWTGlyphAtlas();
     const timeSin = ((Math.sin(Date.now() * 0.01)) * 0.25) + 0.75;
 
     const mass = getMassTransform();
-
-    let drawMassGhost = false;
-
-    if (mass.x !== 0 || mass.y !== 0 || mass.r !== 0 || mass.sx !== 1 || mass.sy !== 1) {
-        drawMassGhost = true;
-        el("massB").disabled = false;
-    }
-    else {
-        el("massB").disabled = true;
+    const drawMassGhost = (mass.x !== 0 || mass.y !== 0 || mass.r !== 0 || mass.sx !== 1 || mass.sy !== 1);
+    const massBtn = el("massB");
+    if (massBtn && massBtn.disabled === drawMassGhost) {
+        massBtn.disabled = !drawMassGhost;
     }
 
     const outlineCheckBoxEl = el("outlineCheckBox");
@@ -338,77 +921,366 @@ function drawStuff() {
     const selectedColor = "rgba(0, 0, 255, " + timeSin.toString() + ")";
     const noTransform = (point) => point;
 
-    function drawStuffObject(object, c, w, transformationFunc, layerOpacity = 1) {
-        const objOutlineColor = `rgba(255, 255, 255, ${layerOpacity})`;
-        switch (object.type) {
-            case "line":
-                const from = v2disposSight2v2canvas(transformationFunc(object.start, mass.x, mass.y, mass.r, mass.sx, mass.sy));
-                const to = v2disposSight2v2canvas(transformationFunc(object.end, mass.x, mass.y, mass.r, mass.sx, mass.sy));
+    const scale = screenZoom * getBaseScale();
+    const halfW = canvas.width * 0.5;
+    const halfH = canvas.height * 0.5;
+    const pxOriginX = halfW - screenPos.x * scale;
+    const pxOriginY = halfH - screenPos.y * scale;
+    const invScale = 1 / scale;
 
-                if (outlineCheckBoxVal) {
-                    ctx.beginPath();
-                    ctx.moveTo(from.x, from.y);
-                    ctx.lineTo(to.x, to.y);
-                    ctx.strokeStyle = objOutlineColor;
-                    ctx.lineWidth = getLineWidth(w + 1);
-                    ctx.stroke();
-                }
+    let viewMinX, viewMaxX, viewMinY, viewMaxY;
+    if (globalVisualRotation === 0) {
+        viewMinX = screenPos.x - halfW * invScale;
+        viewMaxX = screenPos.x + halfW * invScale;
+        viewMinY = screenPos.y - halfH * invScale;
+        viewMaxY = screenPos.y + halfH * invScale;
+    } else {
+        const diagR = Math.hypot(halfW, halfH) * invScale;
+        viewMinX = screenPos.x - diagR;
+        viewMaxX = screenPos.x + diagR;
+        viewMinY = screenPos.y - diagR;
+        viewMaxY = screenPos.y + diagR;
+    }
 
-                ctx.beginPath();
-                ctx.moveTo(from.x, from.y);
-                ctx.lineTo(to.x, to.y);
-                ctx.strokeStyle = c;
-                ctx.lineWidth = getLineWidth(w);
-                ctx.stroke();
-                break;
+    const baseLineW1 = getLineWidth(1);
+    const baseLineW2 = getLineWidth(2);
+    const baseLineW3 = getLineWidth(3);
+    const baseLineW4 = getLineWidth(4);
+    const baseLineW15 = getLineWidth(1.5);
 
-            case "quad":
-                const pos1 = v2disposSight2v2canvas(transformationFunc(object.pos1, mass.x, mass.y, mass.r, mass.sx, mass.sy));
-                const pos2 = v2disposSight2v2canvas(transformationFunc(object.pos2, mass.x, mass.y, mass.r, mass.sx, mass.sy));
-                const pos3 = v2disposSight2v2canvas(transformationFunc(object.pos3, mass.x, mass.y, mass.r, mass.sx, mass.sy));
-                const pos4 = v2disposSight2v2canvas(transformationFunc(object.pos4, mass.x, mass.y, mass.r, mass.sx, mass.sy));
+    const isActivelyZooming = performance.now() < zoomIdleUntil;
 
-                if (outlineCheckBoxVal) {
-                    ctx.beginPath();
-                    ctx.moveTo(pos1.x, pos1.y);
-                    ctx.lineTo(pos2.x, pos2.y);
-                    ctx.lineTo(pos3.x, pos3.y);
-                    ctx.lineTo(pos4.x, pos4.y);
-                    ctx.closePath();
-                    ctx.strokeStyle = objOutlineColor;
-                    ctx.lineWidth = getLineWidth(w + 1);
-                    ctx.stroke();
-                }
+    function renderObjectList(targetCtx, items, transformationFunc, isMassGhost, filterFn, defaultOpacity = 1, useAtlasForText = false, viewBounds = null) {
+        const rOriginX = viewBounds ? viewBounds.pxOriginX : pxOriginX;
+        const rOriginY = viewBounds ? viewBounds.pxOriginY : pxOriginY;
+        const rMinX = viewBounds ? viewBounds.minX : viewMinX;
+        const rMaxX = viewBounds ? viewBounds.maxX : viewMaxX;
+        const rMinY = viewBounds ? viewBounds.minY : viewMinY;
+        const rMaxY = viewBounds ? viewBounds.maxY : viewMaxY;
 
-                ctx.beginPath();
-                ctx.moveTo(pos1.x, pos1.y);
-                ctx.lineTo(pos2.x, pos2.y);
-                ctx.lineTo(pos3.x, pos3.y);
-                ctx.lineTo(pos4.x, pos4.y);
-                ctx.closePath();
-                ctx.fillStyle = c;
-                ctx.fill();
-                break;
+        let textBatchActive = false;
+        let lastFont = "";
+        let lastFill = "";
+        let lastSpacing = "";
+        let circleBatchColor = null;
+        const defaultColor = "rgba(0, 0, 0, " + defaultOpacity + ")";
+        const objOutlineColor = "rgba(255, 255, 255, " + defaultOpacity + ")";
+        const hidePerTextBox = (tool === "select" && (selectedObjectsSet.size > 0 || isSelecting));
+        const quantSelAlpha = selectedObjectsSet.size > 100 ? (Math.round(timeSin * 10) / 10) : timeSin;
+        const selTextColor = `rgba(0, 0, 255, ${quantSelAlpha})`;
+
+        function flushCircleBatch() {
+            if (circleBatchColor !== null) {
+                targetCtx.fillStyle = circleBatchColor;
+                lastFill = circleBatchColor;
+                targetCtx.fill();
+                circleBatchColor = null;
+            }
         }
+
+        function endTextBatch() {
+            flushCircleBatch();
+            if (textBatchActive) {
+                targetCtx.restore();
+                textBatchActive = false;
+                lastFont = "";
+                lastFill = "";
+                lastSpacing = "";
+            }
+        }
+
+        function ensureTextBatch() {
+            if (!textBatchActive) {
+                targetCtx.save();
+                targetCtx.textBaseline = 'alphabetic';
+                targetCtx.textAlign = 'left';
+                targetCtx.imageSmoothingEnabled = true;
+                if (outlineCheckBoxVal) targetCtx.lineJoin = 'round';
+                textBatchActive = true;
+            }
+        }
+
+        const isDirect = transformationFunc === noTransform;
+
+        for (let pass = 0; pass < 3; pass++) {
+            const passType = pass === 0 ? "line" : (pass === 1 ? "text" : "quad");
+            if (pass !== 1) endTextBatch();
+            for (let idx = 0; idx < items.length; idx++) {
+                const object = items[idx];
+                if (!object || object.type !== passType) continue;
+                if (filterFn && !filterFn(object)) continue;
+
+            const isSel = !isMassGhost && !!object.selected;
+            const c = isMassGhost ? "rgba(0, 128, 0, 0.5)" : (isSel ? selectedColor : defaultColor);
+
+            if (object.type === "line") {
+                endTextBatch();
+                const p1 = isDirect ? object.start : transformationFunc(object.start, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+                const p2 = isDirect ? object.end : transformationFunc(object.end, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+
+                if (isDirect) {
+                    const minX = p1.x < p2.x ? p1.x : p2.x;
+                    const maxX = p1.x > p2.x ? p1.x : p2.x;
+                    const minY = p1.y < p2.y ? p1.y : p2.y;
+                    const maxY = p1.y > p2.y ? p1.y : p2.y;
+                    if (maxX < rMinX || minX > rMaxX || maxY < rMinY || minY > rMaxY) continue;
+                }
+
+                const fx = p1.x * scale + rOriginX;
+                const fy = p1.y * scale + rOriginY;
+                const tx = p2.x * scale + rOriginX;
+                const ty = p2.y * scale + rOriginY;
+
+                if (outlineCheckBoxVal) {
+                    targetCtx.beginPath();
+                    targetCtx.moveTo(fx, fy);
+                    targetCtx.lineTo(tx, ty);
+                    targetCtx.strokeStyle = objOutlineColor;
+                    targetCtx.lineWidth = isSel ? baseLineW4 : baseLineW2;
+                    targetCtx.stroke();
+                }
+
+                targetCtx.beginPath();
+                targetCtx.moveTo(fx, fy);
+                targetCtx.lineTo(tx, ty);
+                targetCtx.strokeStyle = c;
+                targetCtx.lineWidth = isSel ? baseLineW3 : baseLineW1;
+                targetCtx.stroke();
+            } else if (object.type === "quad") {
+                endTextBatch();
+                const q1 = isDirect ? object.pos1 : transformationFunc(object.pos1, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+                const q2 = isDirect ? object.pos2 : transformationFunc(object.pos2, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+                const q3 = isDirect ? object.pos3 : transformationFunc(object.pos3, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+                const q4 = isDirect ? object.pos4 : transformationFunc(object.pos4, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+
+                if (isDirect) {
+                    const minX = Math.min(q1.x, q2.x, q3.x, q4.x);
+                    const maxX = Math.max(q1.x, q2.x, q3.x, q4.x);
+                    const minY = Math.min(q1.y, q2.y, q3.y, q4.y);
+                    const maxY = Math.max(q1.y, q2.y, q3.y, q4.y);
+                    if (maxX < rMinX || minX > rMaxX || maxY < rMinY || minY > rMaxY) continue;
+                }
+
+                const x1 = q1.x * scale + rOriginX, y1 = q1.y * scale + rOriginY;
+                const x2 = q2.x * scale + rOriginX, y2 = q2.y * scale + rOriginY;
+                const x3 = q3.x * scale + rOriginX, y3 = q3.y * scale + rOriginY;
+                const x4 = q4.x * scale + rOriginX, y4 = q4.y * scale + rOriginY;
+
+                targetCtx.beginPath();
+                targetCtx.moveTo(x1, y1);
+                targetCtx.lineTo(x2, y2);
+                targetCtx.lineTo(x3, y3);
+                targetCtx.lineTo(x4, y4);
+                targetCtx.closePath();
+
+                if (outlineCheckBoxVal) {
+                    targetCtx.strokeStyle = objOutlineColor;
+                    targetCtx.lineWidth = isSel ? baseLineW4 : baseLineW2;
+                    targetCtx.stroke();
+                }
+
+                targetCtx.fillStyle = c;
+                targetCtx.fill();
+            } else if (object.type === "text") {
+                const posWorld = isDirect ? object.pos : transformationFunc(object.pos, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+                const safeSize = (typeof object.size === 'number' && object.size > 0) ? object.size : 10;
+                const fontSizeSight = safeSize * WT_TEXT_SIZE_SCALE;
+                const wtm = getWTObjectMeta(object);
+                const maxWidthSight = Math.max(fontSizeSight * 0.4, wtm.maxWidthEm * fontSizeSight);
+                const lineCount = wtm.lineCount;
+                const halfMultiSpan = ((lineCount - 1) * fontSizeSight * 1.15) * 0.5;
+                const padCull = outlineCheckBoxVal ? fontSizeSight * 0.15 : 0;
+
+                const alignVal = object.align || 0;
+                const xOffSight = WT_TEXT_X_OFFSET_EM * fontSizeSight;
+                const xAnchor = posWorld.x + xOffSight;
+                const minX = (alignVal === 1 ? xAnchor : (alignVal === -1 ? xAnchor - maxWidthSight : xAnchor - maxWidthSight * 0.5)) - padCull;
+                const maxX = (alignVal === 1 ? xAnchor + maxWidthSight : (alignVal === -1 ? xAnchor : xAnchor + maxWidthSight * 0.5)) + padCull;
+                const minY = posWorld.y + (WT_TEXT_BASELINE_OFFSET - WT_TEXT_CAP_HEIGHT_EM) * fontSizeSight - halfMultiSpan - padCull;
+                const maxY = posWorld.y + WT_TEXT_BASELINE_OFFSET * fontSizeSight + halfMultiSpan + padCull;
+
+                if (maxX < rMinX || minX > rMaxX || maxY < rMinY || minY > rMaxY) continue;
+
+                ensureTextBatch();
+
+                const fontSizePx = fontSizeSight * scale;
+                const fillCol = isMassGhost ? c : (isSel ? selTextColor : getCachedWTColor(object, defaultOpacity));
+                let outlineCol = null;
+                if (outlineCheckBoxVal) {
+                    const tc = object.color || { r: 0, g: 0, b: 0 };
+                    const lum = 0.299 * tc.r + 0.587 * tc.g + 0.114 * tc.b;
+                    outlineCol = lum > 140 ? `rgba(0, 0, 0, ${defaultOpacity})` : `rgba(255, 255, 255, ${defaultOpacity})`;
+                    targetCtx.strokeStyle = outlineCol;
+                    targetCtx.lineWidth = baseLineW2;
+                }
+
+                const cxPx = (posWorld.x + xOffSight) * scale + rOriginX;
+                const cyPx = posWorld.y * scale + rOriginY;
+                const lineHeightPx = fontSizePx * 1.15;
+                const startBaselineY = cyPx + WT_TEXT_BASELINE_OFFSET * fontSizePx - ((lineCount - 1) * lineHeightPx) * 0.5;
+
+                let handledSolo = false;
+                if (!wtm.hasNewline && wtm.layout0.chars.length === 1 && !outlineCol) {
+                    const ch0 = wtm.layout0.chars[0];
+                    if (ch0 === '\u2577' || ch0 === '\u252A') {
+                        const x0 = alignVal === 1 ? cxPx : (alignVal === -1 ? cxPx - wtm.layout0.totalEmWidth * fontSizePx : cxPx - wtm.layout0.totalEmWidth * fontSizePx * 0.5);
+                        if (ch0 === '\u2577') {
+                            const arcX = x0 + 0.49885 * fontSizePx;
+                            const arcY = startBaselineY - 0.35550 * fontSizePx;
+                            const arcR = WT_SYMBOL_CIRCLE_RADIUS_EM * fontSizePx;
+                            if (circleBatchColor !== fillCol) {
+                                flushCircleBatch();
+                                circleBatchColor = fillCol;
+                                targetCtx.beginPath();
+                            }
+                            targetCtx.moveTo(arcX + arcR, arcY);
+                            targetCtx.arc(arcX, arcY, arcR, 0, Math.PI * 2);
+                        } else {
+                            flushCircleBatch();
+                            if (lastFill !== fillCol) { targetCtx.fillStyle = fillCol; lastFill = fillCol; }
+                            drawWTHorzBar(targetCtx, x0, startBaselineY, fontSizePx, false);
+                        }
+                        handledSolo = true;
+                    }
+                }
+                if (!handledSolo) {
+                    flushCircleBatch();
+                    const mipPx = useAtlasForText ? getWTGlyphAtlasMip(fontSizePx) : 0;
+
+                    if (mipPx > 0 && !outlineCol) {
+                        const invMip = fontSizePx / mipPx;
+                        const spPx = fontSizePx * WT_TEXT_LETTER_SPACING_EM;
+                        for (let li = 0; li < lineCount; li++) {
+                            const y = startBaselineY + li * lineHeightPx;
+                            const layout = wtm.hasNewline ? wtm.lineLayouts[li] : wtm.layout0;
+                            const totalW = layout.totalEmWidth * fontSizePx;
+                            let x = alignVal === 1 ? cxPx : (alignVal === -1 ? cxPx - totalW : cxPx - totalW * 0.5);
+                            const charCount = layout.chars.length;
+
+                            for (let j = 0; j < charCount; j++) {
+                                const ch = layout.chars[j];
+                                if (ch === '\u2577') {
+                                    if (lastFill !== fillCol) { targetCtx.fillStyle = fillCol; lastFill = fillCol; }
+                                    drawScaledWTCircle(targetCtx, x, y, fontSizePx, false);
+                                } else if (ch === '\u252A') {
+                                    if (lastFill !== fillCol) { targetCtx.fillStyle = fillCol; lastFill = fillCol; }
+                                    drawWTHorzBar(targetCtx, x, y, fontSizePx, false);
+                                } else {
+                                    const entry = getWTGlyphAtlasEntry(ch, mipPx, fillCol);
+                                    if (entry) {
+                                        targetCtx.drawImage(
+                                            entry.canvas,
+                                            entry.x, entry.y, entry.w, entry.h,
+                                            x - entry.ox * invMip, y - entry.oy * invMip,
+                                            entry.w * invMip, entry.h * invMip
+                                        );
+                                    } else if (entry === undefined) {
+                                        const fontStr = getWTFontStr(fontSizePx);
+                                        if (lastFont !== fontStr) {
+                                            targetCtx.font = fontStr;
+                                            lastFont = fontStr;
+                                        }
+                                        if (lastFill !== fillCol) {
+                                            targetCtx.fillStyle = fillCol;
+                                            lastFill = fillCol;
+                                        }
+                                        if (SUPPORTS_CTX_LETTER_SPACING && lastSpacing !== '0px') {
+                                            targetCtx.letterSpacing = '0px';
+                                            lastSpacing = '0px';
+                                        }
+                                        targetCtx.fillText(ch, x, y);
+                                    }
+                                }
+                                if (j + 1 < charCount) {
+                                    x += layout.emAdvances[j] * fontSizePx + spPx;
+                                }
+                            }
+                        }
+                    } else {
+                        const fontStr = getWTFontStr(fontSizePx);
+                        if (lastFont !== fontStr) {
+                            targetCtx.font = fontStr;
+                            lastFont = fontStr;
+                        }
+                        if (lastFill !== fillCol) {
+                            targetCtx.fillStyle = fillCol;
+                            lastFill = fillCol;
+                        }
+
+                        for (let li = 0; li < lineCount; li++) {
+                            const y = startBaselineY + li * lineHeightPx;
+                            const layout = wtm.hasNewline ? wtm.lineLayouts[li] : wtm.layout0;
+                            const totalW = layout.totalEmWidth * fontSizePx;
+                            let x = alignVal === 1 ? cxPx : (alignVal === -1 ? cxPx - totalW : cxPx - totalW * 0.5);
+
+                            if (!layout.hasSymShift && (layout.chars.length <= 1 || SUPPORTS_CTX_LETTER_SPACING)) {
+                                if (SUPPORTS_CTX_LETTER_SPACING) {
+                                    const sp = layout.chars.length <= 1 ? '0px' : getWTSpacingStr(fontSizePx * WT_TEXT_LETTER_SPACING_EM);
+                                    if (lastSpacing !== sp) {
+                                        targetCtx.letterSpacing = sp;
+                                        lastSpacing = sp;
+                                    }
+                                }
+                                if (outlineCol) targetCtx.strokeText(layout.dispLine, x, y);
+                                targetCtx.fillText(layout.dispLine, x, y);
+                            } else {
+                                if (SUPPORTS_CTX_LETTER_SPACING && lastSpacing !== '0px') {
+                                    targetCtx.letterSpacing = '0px';
+                                    lastSpacing = '0px';
+                                }
+                                const spPx = fontSizePx * WT_TEXT_LETTER_SPACING_EM;
+                                for (let j = 0; j < layout.chars.length; j++) {
+                                    const ch = layout.chars[j];
+                                    if (ch === '\u2577') {
+                                        drawScaledWTCircle(targetCtx, x, y, fontSizePx, !!outlineCol);
+                                    } else if (ch === '\u252A') {
+                                        drawWTHorzBar(targetCtx, x, y, fontSizePx, !!outlineCol);
+                                    } else {
+                                        if (outlineCol) targetCtx.strokeText(ch, x, y);
+                                        targetCtx.fillText(ch, x, y);
+                                    }
+                                    if (j + 1 < layout.chars.length) {
+                                        x += layout.emAdvances[j] * fontSizePx + spPx;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (isSel && !hidePerTextBox) {
+                    endTextBatch();
+                    const pad = Math.max(0.015, fontSizeSight * 0.14);
+                    drawWTTextDashedBox(targetCtx, {
+                        minX: minX + padCull - pad,
+                        minY: minY + padCull - pad,
+                        maxX: maxX - padCull + pad,
+                        maxY: maxY - padCull + pad
+                    }, "rgba(0, 120, 215, 0.8)", baseLineW15);
+                }
+            }
+            }
+        }
+        endTextBatch();
     }
 
     if (isAnimatingDrawing) {
-        let count = 0;
-        for (const object of animatedObjectsList) {
-            if (count > animationProgress) break;
-
-            const layerId = object.layer || 1;
-            if (typeof isLayerVisible === 'function' && !isLayerVisible(layerId)) {
-                count++;
-                continue;
+        const limit = Math.min(animatedObjectsList.length, Math.floor(animationProgress) + 1);
+        const visibleItems = [];
+        const visCache = new Map();
+        for (let i = 0; i < limit; i++) {
+            const obj = animatedObjectsList[i];
+            if (!obj) continue;
+            const lid = obj.layer || 1;
+            let vis = visCache.get(lid);
+            if (vis === undefined) {
+                vis = typeof isLayerVisible !== 'function' || isLayerVisible(lid);
+                visCache.set(lid, vis);
             }
-
-            const layerOpacity = (typeof getLayerOpacity === 'function') ? getLayerOpacity(layerId) : 1;
-            const objDefaultColor = "rgba(0, 0, 0, " + layerOpacity + ")";
-
-            drawStuffObject(object, objDefaultColor, 1, noTransform, layerOpacity);
-            count++;
+            if (vis) visibleItems.push(obj);
         }
+        const op = (typeof getLayerOpacity === 'function') ? getLayerOpacity(1) : 1;
+        renderObjectList(ctx, visibleItems, noTransform, false, null, op);
 
         animationProgress += animationSpeed;
         if (animationProgress >= animatedObjectsList.length + (60 * animationSpeed)) {
@@ -416,61 +1288,185 @@ function drawStuff() {
         }
     } else {
         const curLayers = (typeof getLayers === 'function') ? getLayers() : null;
+        const layerOpacity = (typeof getLayerOpacity === 'function') ? getLayerOpacity(1) : 1;
+
+        let layersSig = String(layerOpacity);
         if (curLayers && curLayers.length > 1) {
-            const layerMap = new Map();
-            for (const l of curLayers) {
-                if (l.visible) layerMap.set(l.id, []);
+            for (let i = 0; i < curLayers.length; i++) {
+                const l = curLayers[i];
+                layersSig += ',' + l.id + ':' + (l.visible ? 1 : 0);
             }
-            const fallbackObjs = [];
-            for (const [id, object] of objects) {
-                const lId = object.layer || 1;
-                const bucket = layerMap.get(lId);
-                if (bucket) {
-                    bucket.push([id, object]);
-                } else if (typeof isLayerVisible !== 'function' || isLayerVisible(lId)) {
-                    fallbackObjs.push([id, object]);
+        } else {
+            const singleLayerId = (curLayers && curLayers[0]) ? curLayers[0].id : 1;
+            const singleVis = typeof isLayerVisible !== 'function' || isLayerVisible(singleLayerId);
+            layersSig += ',' + singleLayerId + ':' + (singleVis ? 1 : 0);
+        }
+
+        const padX = globalVisualRotation === 0 ? Math.min(480, Math.round(canvas.width * 0.35)) : 0;
+        const padY = globalVisualRotation === 0 ? Math.min(320, Math.round(canvas.height * 0.35)) : 0;
+        const baseKey = `${canvas.width}x${canvas.height}|${globalVisualRotation}|${outlineCheckBoxVal ? 1 : 0}|${staticSceneVersion}|${layersSig}`;
+        const allowStaticDuringZoomOut = isActivelyZooming && !dragging && globalVisualRotation === 0 && staticSceneCanvas && staticCacheBaseKey === baseKey && staticCacheScale > scale;
+
+        let staticHit = false;
+        let blitX = 0, blitY = 0, blitW = 0, blitH = 0;
+
+        if (!isSelecting && !isDraggingSelected && !transformState.active && staticSceneCanvas && staticCacheBaseKey === baseKey) {
+            if (scale === staticCacheScale && (!isActivelyZooming || dragging)) {
+                if (globalVisualRotation === 0) {
+                    const shiftX = (staticCacheScreenPos.x - screenPos.x) * scale;
+                    const shiftY = (staticCacheScreenPos.y - screenPos.y) * scale;
+                    if (Math.abs(shiftX) <= staticCachePadX + 0.5 && Math.abs(shiftY) <= staticCachePadY + 0.5) {
+                        staticHit = true;
+                        blitX = shiftX - staticCachePadX;
+                        blitY = shiftY - staticCachePadY;
+                        blitW = staticSceneCanvas.width;
+                        blitH = staticSceneCanvas.height;
+                    }
+                } else if (screenPos.x === staticCacheScreenPos.x && screenPos.y === staticCacheScreenPos.y) {
+                    staticHit = true;
+                    blitX = 0; blitY = 0;
+                    blitW = staticSceneCanvas.width;
+                    blitH = staticSceneCanvas.height;
+                }
+            } else if (allowStaticDuringZoomOut) {
+                const drawRatio = scale / staticCacheScale;
+                if (drawRatio >= 0.45 && drawRatio < 1.0) {
+                    const dx = halfW + (staticCacheScreenPos.x - screenPos.x) * scale - (halfW + staticCachePadX) * drawRatio;
+                    const dy = halfH + (staticCacheScreenPos.y - screenPos.y) * scale - (halfH + staticCachePadY) * drawRatio;
+                    const dw = staticSceneCanvas.width * drawRatio;
+                    const dh = staticSceneCanvas.height * drawRatio;
+                    if (dx <= 0.5 && dy <= 0.5 && (dx + dw) >= canvas.width - 0.5 && (dy + dh) >= canvas.height - 0.5) {
+                        staticHit = true;
+                        blitX = dx; blitY = dy; blitW = dw; blitH = dh;
+                    }
                 }
             }
-            const layerOpacity = (typeof getLayerOpacity === 'function') ? getLayerOpacity() : 1;
-            const objDefaultColor = "rgba(0, 0, 0, " + layerOpacity + ")";
+        }
 
-            for (const [id, object] of fallbackObjs) {
-                const color = !object.selected ? objDefaultColor : selectedColor;
-                const width = !object.selected ? 1 : 3;
-                drawStuffObject(object, color, width, noTransform, layerOpacity);
-            }
-            for (let i = curLayers.length - 1; i >= 0; i--) {
-                const l = curLayers[i];
-                const bucket = layerMap.get(l.id);
-                if (!bucket) continue;
-                for (const [id, object] of bucket) {
-                    const color = !object.selected ? objDefaultColor : selectedColor;
-                    const width = !object.selected ? 1 : 3;
-                    drawStuffObject(object, color, width, noTransform, layerOpacity);
+        if (staticHit) {
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.imageSmoothingEnabled = true;
+            ctx.drawImage(staticSceneCanvas, blitX, blitY, blitW, blitH);
+            ctx.restore();
+
+            if (selectedId !== null || selectedObjectsSet.size > 0) {
+                const selItems = [];
+                if (selectedObjectsSet.size > 0) {
+                    for (const id of selectedObjectsSet) {
+                        const o = objects.get(id);
+                        if (o && (typeof isLayerVisible !== 'function' || isLayerVisible(o.layer || 1))) selItems.push(o);
+                    }
+                } else if (selectedId !== null) {
+                    const o = objects.get(selectedId);
+                    if (o && (typeof isLayerVisible !== 'function' || isLayerVisible(o.layer || 1))) selItems.push(o);
+                }
+                if (selItems.length > 0) {
+                    renderObjectList(ctx, selItems, noTransform, false, null, layerOpacity, false);
                 }
             }
         } else {
-            for (const [id, object] of objects) {
-                const layerId = object.layer || 1;
-                if (typeof isLayerVisible === 'function' && !isLayerVisible(layerId)) continue;
+            const ordSig = `${staticSceneVersion}|${layersSig}`;
+            let orderedObjects;
+            if (cachedOrderedObjects && cachedOrderedSig === ordSig) {
+                orderedObjects = cachedOrderedObjects;
+            } else {
+                orderedObjects = [];
+                if (curLayers && curLayers.length > 1) {
+                    const layerMap = new Map();
+                    for (let i = 0; i < curLayers.length; i++) {
+                        const l = curLayers[i];
+                        if (l.visible) layerMap.set(l.id, []);
+                    }
+                    const fallbackObjs = [];
+                    for (const object of objects.values()) {
+                        const lId = object.layer || 1;
+                        const bucket = layerMap.get(lId);
+                        if (bucket) {
+                            bucket.push(object);
+                        } else if (typeof isLayerVisible !== 'function' || isLayerVisible(lId)) {
+                            fallbackObjs.push(object);
+                        }
+                    }
+                    for (let i = 0; i < fallbackObjs.length; i++) orderedObjects.push(fallbackObjs[i]);
+                    for (let i = curLayers.length - 1; i >= 0; i--) {
+                        const bucket = layerMap.get(curLayers[i].id);
+                        if (bucket) {
+                            for (let j = 0; j < bucket.length; j++) orderedObjects.push(bucket[j]);
+                        }
+                    }
+                } else {
+                    const singleLayerId = (curLayers && curLayers[0]) ? curLayers[0].id : 1;
+                    const singleVis = typeof isLayerVisible !== 'function' || isLayerVisible(singleLayerId);
+                    if (singleVis) {
+                        for (const object of objects.values()) {
+                            const lid = object.layer || 1;
+                            if (lid === singleLayerId || typeof isLayerVisible !== 'function' || isLayerVisible(lid)) {
+                                orderedObjects.push(object);
+                            }
+                        }
+                    }
+                }
+                cachedOrderedSig = ordSig;
+                cachedOrderedObjects = orderedObjects;
+            }
 
-                const layerOpacity = (typeof getLayerOpacity === 'function') ? getLayerOpacity(layerId) : 1;
-                const objDefaultColor = "rgba(0, 0, 0, " + layerOpacity + ")";
-                const color = !object.selected ? objDefaultColor : selectedColor;
-                const width = !object.selected ? 1 : 3;
+            const rebuildStaticForPan = dragging && globalVisualRotation === 0 && orderedObjects.length > 120;
+            const canBuildStaticCache = (!dragging && !isSelecting && !isActivelyZooming && !isDraggingSelected && !transformState.active) || rebuildStaticForPan;
+            const useAtlasForText = (isActivelyZooming || isSelecting || isDraggingSelected || transformState.active) && !outlineCheckBoxVal && orderedObjects.length > 120;
 
-                drawStuffObject(object, color, width, noTransform, layerOpacity);
+            if (canBuildStaticCache) {
+                const cacheW = canvas.width + padX * 2;
+                const cacheH = canvas.height + padY * 2;
+                if (!staticSceneCanvas) {
+                    staticSceneCanvas = document.createElement('canvas');
+                    staticSceneCtx = staticSceneCanvas.getContext('2d');
+                }
+                if (staticSceneCanvas.width !== cacheW) staticSceneCanvas.width = cacheW;
+                if (staticSceneCanvas.height !== cacheH) staticSceneCanvas.height = cacheH;
+                staticSceneCtx.setTransform(1, 0, 0, 1, 0, 0);
+                staticSceneCtx.clearRect(0, 0, cacheW, cacheH);
+                if (globalVisualRotation !== 0) {
+                    staticSceneCtx.translate(halfW, halfH);
+                    staticSceneCtx.rotate(globalVisualRotation * Math.PI / 180);
+                    staticSceneCtx.translate(-halfW, -halfH);
+                }
+                const cacheBounds = padX > 0 || padY > 0 ? {
+                    pxOriginX: (halfW + padX) - screenPos.x * scale,
+                    pxOriginY: (halfH + padY) - screenPos.y * scale,
+                    minX: screenPos.x - (halfW + padX) * invScale,
+                    maxX: screenPos.x + (halfW + padX) * invScale,
+                    minY: screenPos.y - (halfH + padY) * invScale,
+                    maxY: screenPos.y + (halfH + padY) * invScale
+                } : null;
+
+                renderObjectList(staticSceneCtx, orderedObjects, noTransform, false, (o) => !o.selected, layerOpacity, false, cacheBounds);
+                staticCacheBaseKey = baseKey;
+                staticCacheScale = scale;
+                staticCacheScreenPos = { x: screenPos.x, y: screenPos.y };
+                staticCachePadX = padX;
+                staticCachePadY = padY;
+
+                ctx.save();
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.drawImage(staticSceneCanvas, -padX, -padY);
+                ctx.restore();
+
+                if (selectedId !== null || selectedObjectsSet.size > 0) {
+                    renderObjectList(ctx, orderedObjects, noTransform, false, (o) => !!o.selected, layerOpacity, false);
+                }
+            } else {
+                renderObjectList(ctx, orderedObjects, noTransform, false, null, layerOpacity, useAtlasForText);
             }
         }
     }
 
     if (drawMassGhost) {
-        for (const [id, object] of objects) {
-            drawStuffObject(object, "rgba(0, 128, 0, 0.5)", 1, massTransformPoint);
-        }
+        const allObjs = Array.from(objects.values());
+        renderObjectList(ctx, allObjs, massTransformPoint, true, null, 1);
     }
 
-    ctx.lineWidth = getLineWidth(1);
+    ctx.lineWidth = baseLineW1;
 }
 
 function getMousePos(offsetX, offsetY) {
@@ -531,6 +1527,43 @@ function drawGhost() {
             ctx.fill();
         }
 
+        ctx.restore();
+    }
+    if (window.vectorizeTempTextColor && window.vectorizeTempTextColor.length > 0) {
+        ctx.save();
+        const dotScale = screenZoom * getBaseScale();
+        const rCoeff = (dotScale * 0.004423) / 0.70;
+        let minPx = Infinity, minPy = Infinity, maxPx = -Infinity, maxPy = -Infinity;
+        for (const dot of window.vectorizeTempTextColor) {
+            const p = v2disposSight2v2canvas(dot.pos);
+            const r = Math.max(0.5, dot.size * rCoeff);
+            if (!window.vectorizeTempTextColorBounds) {
+                if (p.x - r < minPx) minPx = p.x - r;
+                if (p.y - r < minPy) minPy = p.y - r;
+                if (p.x + r > maxPx) maxPx = p.x + r;
+                if (p.y + r > maxPy) maxPy = p.y + r;
+            }
+            ctx.fillStyle = `rgb(${dot.color.r}, ${dot.color.g}, ${dot.color.b})`;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.strokeStyle = "rgba(0, 120, 215, 0.95)";
+        ctx.lineWidth = getLineWidth(2);
+        ctx.setLineDash([8, 6]);
+        if (window.vectorizeTempTextColorBounds && window.vectorizeTempTextColorBounds.length === 4) {
+            const corners = window.vectorizeTempTextColorBounds.map(pt => v2disposSight2v2canvas(pt));
+            ctx.beginPath();
+            ctx.moveTo(corners[0].x, corners[0].y);
+            ctx.lineTo(corners[1].x, corners[1].y);
+            ctx.lineTo(corners[2].x, corners[2].y);
+            ctx.lineTo(corners[3].x, corners[3].y);
+            ctx.closePath();
+            ctx.stroke();
+        } else if (Number.isFinite(minPx)) {
+            ctx.strokeRect(minPx, minPy, maxPx - minPx, maxPy - minPy);
+        }
+        ctx.setLineDash([]);
         ctx.restore();
     }
     if (typeof mousePos === "undefined") return;
@@ -819,6 +1852,27 @@ function drawGhost() {
             break;
         case "text":
             if (textToolState.active) {
+                if (typeof isWTTextMode === 'function' && isWTTextMode()) {
+                    const txt = document.getElementById('textInputContent')?.value || '';
+                    const sz = parseFloat(document.getElementById('textFontSize')?.value) || 10;
+                    const wtColor = typeof getWTTextColor === 'function' ? getWTTextColor() : { r: 0, g: 0, b: 0, a: 255 };
+                    const posSight = { x: textToolState.rect.x, y: textToolState.rect.y };
+                    const metrics = getWTTextMetrics(txt, sz, 0, posSight);
+                    const paddedBox = getWTTextPaddedBox(metrics);
+
+                    drawWTTextDashedBox(ctx, paddedBox, "rgba(0, 0, 0, 0.8)", getLineWidth(1));
+
+                    if (txt) {
+                        const posCanvas = v2disposSight2v2canvas(posSight);
+                        let outlineCol = null;
+                        if (el("outlineCheckBox")?.checked) {
+                            const lum = 0.299 * wtColor.r + 0.587 * wtColor.g + 0.114 * wtColor.b;
+                            outlineCol = lum > 140 ? "rgba(0, 0, 0, 0.8)" : "rgba(255, 255, 255, 0.8)";
+                        }
+                        drawWTTextOnContext(ctx, txt, sz, 0, posCanvas, screenZoom * getBaseScale(), formatWTTextColor(wtColor, 1), outlineCol, getLineWidth(2));
+                    }
+                    break;
+                }
                 const rectCanvas = {
                     tl: v2disposSight2v2canvas({ x: textToolState.rect.x, y: textToolState.rect.y }),
                     br: v2disposSight2v2canvas({ x: textToolState.rect.x + textToolState.rect.w, y: textToolState.rect.y + textToolState.rect.h }),
@@ -1190,16 +2244,18 @@ function drawGhost() {
 
             ctx.strokeStyle = "rgba(0, 0, 0, 0.8)";
             ctx.fillStyle = "rgba(255, 255, 255, 1)";
-            const handles = getTransformHandles(box);
-            const tHandle = handles.find(h => h.id === 'scale_t').p;
-            const rotHandle = handles.find(h => h.id === 'rotate').p;
+            const handles = getTransformHandles(box, !isSelectionTextOnly());
+            const tHandle = handles.find(h => h.id === 'scale_t')?.p;
+            const rotHandle = handles.find(h => h.id === 'rotate')?.p;
 
-            const tScreen = v2disposSight2v2canvas(tHandle);
-            const rotScreen = v2disposSight2v2canvas(rotHandle);
-            ctx.beginPath();
-            ctx.moveTo(tScreen.x, tScreen.y);
-            ctx.lineTo(rotScreen.x, rotScreen.y);
-            ctx.stroke();
+            if (tHandle && rotHandle) {
+                const tScreen = v2disposSight2v2canvas(tHandle);
+                const rotScreen = v2disposSight2v2canvas(rotHandle);
+                ctx.beginPath();
+                ctx.moveTo(tScreen.x, tScreen.y);
+                ctx.lineTo(rotScreen.x, rotScreen.y);
+                ctx.stroke();
+            }
 
             handles.forEach(h => {
                 const canvasPos = v2disposSight2v2canvas(h.p);
@@ -1246,7 +2302,7 @@ function drawGhost() {
             ctx.restore();
         }
     }
-    if (tool === "select" && selectedObjectsSet.size > 0 && !selectionRect) {
+    if (tool === "select" && selectedObjectsSet.size > 0 && !selectionRect && !isSelecting) {
         const currentHash = Array.from(selectedObjectsSet).sort().join(',');
 
         if (!transformState.box || transformState.selectedIdsHash !== currentHash) {
@@ -1278,35 +2334,30 @@ function drawGhost() {
             ctx.stroke();
             ctx.setLineDash([]);
 
-            const handles = getTransformHandles(box);
-            const tHandle = handles.find(h => h.id === 'scale_t').p;
-            const rotHandle = handles.find(h => h.id === 'rotate').p;
+            const handles = getTransformHandles(box, !isSelectionTextOnly(), selectedObjectsSet.size === 1 && isSelectionTextOnly());
+            const tHandle = handles.find(h => h.id === 'scale_t')?.p;
+            const rotHandle = handles.find(h => h.id === 'rotate')?.p;
 
-            const tScreen = v2disposSight2v2canvas(tHandle);
-            const rotScreen = v2disposSight2v2canvas(rotHandle);
-            ctx.beginPath();
-            ctx.moveTo(tScreen.x, tScreen.y);
-            ctx.lineTo(rotScreen.x, rotScreen.y);
-            ctx.stroke();
-
-            function drawCircleHandle(worldPos, radiusPx) {
-                const canvasPos = v2disposSight2v2canvas(worldPos);
+            if (tHandle && rotHandle) {
+                const tScreen = v2disposSight2v2canvas(tHandle);
+                const rotScreen = v2disposSight2v2canvas(rotHandle);
                 ctx.beginPath();
-                ctx.arc(canvasPos.x, canvasPos.y, radiusPx, 0, Math.PI * 2);
-                ctx.fill(); ctx.stroke();
+                ctx.moveTo(tScreen.x, tScreen.y);
+                ctx.lineTo(rotScreen.x, rotScreen.y);
+                ctx.stroke();
             }
 
-            const normalRadius = getLineWidth(8);
-            const rotateRadius = getLineWidth(12);
-
-            handles.forEach(h => {
-                drawCircleHandle(h.p, h.id === 'rotate' ? rotateRadius : normalRadius);
-            });
-
             ctx.restore();
+            drawTransformHandleCircles(handles);
         }
     } else if (selectedObjectsSet.size === 0) {
-        transformState.box = null;
+        if (!transformState.active) transformState.box = null;
+        if (selectedId !== null) {
+            const selObj = objects.get(selectedId);
+            if (selObj && selObj.type === 'text' && (typeof isLayerVisible !== 'function' || isLayerVisible(selObj.layer || 1))) {
+                drawTransformHandleCircles(getTransformHandles(getWTBoxFromTextObj(selObj), false, true));
+            }
+        }
     }
 
 }
@@ -1362,6 +2413,11 @@ function getArrowSources(object) {
             arrowSources.push(v2disposSight2v2canvas(object.pos2));
             arrowSources.push(v2disposSight2v2canvas(object.pos3));
             arrowSources.push(v2disposSight2v2canvas(object.pos4));
+
+            break;
+
+        case "text":
+            arrowSources.push(v2disposSight2v2canvas(object.pos));
 
             break;
     }
@@ -1606,6 +2662,15 @@ function updateSelectionFromLasso() {
             intersects = isLineIntersectingPolygon(obj.start, obj.end, lassoPoints);
         } else if (obj.type === "quad" && (selectionFilterMode === 'all' || selectionFilterMode === 'quads')) {
             intersects = isQuadIntersectingPolygon(obj, lassoPoints);
+        } else if (obj.type === "text" && selectionFilterMode === 'all') {
+            const tb = getTextBoundingBox(obj);
+            const boxQuad = {
+                pos1: { x: tb.minX, y: tb.minY },
+                pos2: { x: tb.maxX, y: tb.minY },
+                pos3: { x: tb.maxX, y: tb.maxY },
+                pos4: { x: tb.minX, y: tb.maxY }
+            };
+            intersects = isQuadIntersectingPolygon(boxQuad, lassoPoints);
         }
 
         if (intersects) {
@@ -1616,7 +2681,7 @@ function updateSelectionFromLasso() {
         }
     }
     updateSelectionInfo();
-    if (typeof refreshObjectsList === 'function') refreshObjectsList();
+    if (!isSelecting && typeof refreshObjectsList === 'function') refreshObjectsList();
 }
 
 function updateSelectionFromRect() {
@@ -1646,6 +2711,9 @@ function updateSelectionFromRect() {
             intersects = isLineIntersectsRect(obj.start, obj.end, minX, minY, maxX, maxY);
         } else if (obj.type === "quad" && (selectionFilterMode === 'all' || selectionFilterMode === 'quads')) {
             intersects = isQuadIntersectsRect(obj, minX, minY, maxX, maxY);
+        } else if (obj.type === "text" && selectionFilterMode === 'all') {
+            const tb = getTextBoundingBox(obj);
+            intersects = !(tb.maxX < minX || tb.minX > maxX || tb.maxY < minY || tb.minY > maxY);
         }
 
         if (intersects) {
@@ -1657,7 +2725,8 @@ function updateSelectionFromRect() {
     }
 
     updateSelectionInfo();
-    if (typeof refreshObjectsList === 'function') refreshObjectsList();
+    if (!isSelecting && typeof refreshObjectsList === 'function') refreshObjectsList();
+    if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
 }
 
 let selectionFilterMode = 'all';
@@ -1749,6 +2818,7 @@ function clearSelection() {
     }
     updateSelectionInfo();
     if (typeof refreshObjectsList === 'function') refreshObjectsList();
+    invalidateStaticSceneCache();
 }
 
 function selectObjectsByIds(ids) {
@@ -1793,6 +2863,7 @@ function selectObjectsByIds(ids) {
 
     updateSelectionInfo();
     refreshObjectsList();
+    invalidateStaticSceneCache();
 }
 
 function updateSelectionInfo() {
@@ -1944,6 +3015,12 @@ function getObjectMoveData(obj) {
             pos3: { x: obj.pos3.x, y: obj.pos3.y },
             pos4: { x: obj.pos4.x, y: obj.pos4.y }
         };
+    } else if (obj.type === "text") {
+        return {
+            type: "text",
+            pos: { x: obj.pos.x, y: obj.pos.y },
+            size: obj.size
+        };
     }
     return null;
 }
@@ -1963,6 +3040,9 @@ function moveObject(obj, delta) {
         obj.pos3.y = rnd(obj.pos3.y + delta.y);
         obj.pos4.x = rnd(obj.pos4.x + delta.x);
         obj.pos4.y = rnd(obj.pos4.y + delta.y);
+    } else if (obj.type === "text") {
+        obj.pos.x = rnd(obj.pos.x + delta.x);
+        obj.pos.y = rnd(obj.pos.y + delta.y);
     }
 }
 
@@ -2024,7 +3104,7 @@ canvas.oncontextmenu = (e) => {
     e.preventDefault();
 };
 
-let dragging = false;
+// Canvas interaction variables declared above render()
 
 let arrowPulling = false;
 let posPulled = null;
@@ -2198,6 +3278,21 @@ canvas.onpointerdown = (e) => {
         mousePosWindow = getMousePos(e.offsetX, e.offsetY);
 
         if (selectedId != null) {
+            if (selectedObjectsSet.size === 0) {
+                const selObj = objects.get(selectedId);
+                if (selObj && selObj.type === 'text' && (typeof isLayerVisible !== 'function' || isLayerVisible(selObj.layer || 1))) {
+                    const selBox = getWTBoxFromTextObj(selObj);
+                    const hitHandle = findHitTransformHandle(getTransformHandles(selBox, false, true), mousePos);
+                    if (hitHandle) {
+                        if (typeof isLayerLocked === 'function' && isLayerLocked(selObj.layer || 1)) {
+                            if (typeof notifyLayerLocked === 'function') notifyLayerLocked();
+                            return;
+                        }
+                        startSelectionTransform(hitHandle.id, selBox, mousePos, [selectedId]);
+                        return;
+                    }
+                }
+            }
             const arrowHitboxes = getArrowHitboxes();
             hoveredArrowHitbox = null;
             for (let i = 0; i < arrowHitboxes.length; i++) {
@@ -2255,12 +3350,16 @@ canvas.onpointerdown = (e) => {
                             case 7: prevValue = object.pos4.y; break;
                         }
                         break;
+                    case "text":
+                        prevValue = posPulled === 0 ? object.pos.x : object.pos.y;
+                        break;
                 }
                 pushEvent("move", { id: selectedId, posPulled: posPulled, prevValue: prevValue });
             }
         } else if (tool === "text") {
             const clickCanvas = getMousePos(e.offsetX, e.offsetY);
             let clickPos = v2canvas2v2disposSight(clickCanvas);
+            const isWT = typeof isWTTextMode === 'function' && isWTTextMode();
 
             if (!textToolState.active) {
                 textToolState.active = true;
@@ -2271,9 +3370,25 @@ canvas.onpointerdown = (e) => {
 
                 textToolState.rect.w = fontSize * 0.05; // Ширина
                 textToolState.rect.h = fontSize * 0.012; // Высота
+                textToolState.manualHeight = 0;
 
                 document.getElementById('textInputContent').focus();
                 updateTextPreview();
+            } else if (isWT) {
+                const txt = document.getElementById('textInputContent')?.value || '';
+                const sz = parseFloat(document.getElementById('textFontSize')?.value) || 10;
+                const padded = getWTTextPaddedBox(getWTTextMetrics(txt, sz, 0, textToolState.rect));
+                if (clickPos.x >= padded.minX && clickPos.x <= padded.maxX &&
+                    clickPos.y >= padded.minY && clickPos.y <= padded.maxY) {
+                    textToolState.action = 'move';
+                    textToolState.offsetX = clickPos.x - textToolState.rect.x;
+                    textToolState.offsetY = clickPos.y - textToolState.rect.y;
+                } else {
+                    textToolState.rect.x = clickPos.x;
+                    textToolState.rect.y = clickPos.y;
+                    document.getElementById('textInputContent').focus();
+                    updateTextPreview();
+                }
             } else {
                 const hitRadius = 20 / screenZoom / getBaseScale();
 
@@ -2344,29 +3459,11 @@ canvas.onpointerdown = (e) => {
             const clickWorld = v2canvas2v2disposSight(clickCanvas);
 
             if (selectedObjectsSet.size > 0 && !selectionRect && transformState.box) {
-                const handles = getTransformHandles(transformState.box);
-                const hitRadius = 8 / screenZoom / getBaseScale();
-                const dist = (p1, p2) => Math.sqrt((p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2);
-
-                let hitHandle = handles.find(h => {
-                    const radiusMod = h.id === 'rotate' ? 1.8 : 1.5;
-                    return dist(clickWorld, h.p) < hitRadius * radiusMod;
-                });
+                const handles = getTransformHandles(transformState.box, !isSelectionTextOnly(), selectedObjectsSet.size === 1 && isSelectionTextOnly());
+                const hitHandle = findHitTransformHandle(handles, clickWorld);
 
                 if (hitHandle) {
-                    transformState.active = true;
-                    transformState.action = hitHandle.id;
-                    transformState.initialBox = JSON.parse(JSON.stringify(transformState.box));
-                    transformState.initialMousePos = clickWorld;
-                    transformState.startAngle = Math.atan2(clickWorld.y - transformState.box.cy, clickWorld.x - transformState.box.cx);
-
-                    transformState.initialData = [];
-                    for (const id of selectedObjectsSet) {
-                        const obj = objects.get(id);
-                        if (obj) {
-                            transformState.initialData.push({ id: id, object: obj, startData: getObjectMoveData(obj) });
-                        }
-                    }
+                    startSelectionTransform(hitHandle.id, transformState.box, clickWorld, selectedObjectsSet);
                     return;
                 }
             }
@@ -2386,6 +3483,13 @@ canvas.onpointerdown = (e) => {
                             }
                         } else if (obj.type === "quad") {
                             if (isPointInQuad(clickWorld, obj)) {
+                                clickedOnSelected = true;
+                                break;
+                            }
+                        } else if (obj.type === "text") {
+                            const tb = selectedObjectsSet.size === 1 ? getWTTextPaddedBox(getTextBoundingBox(obj)) : getTextBoundingBox(obj);
+                            if (clickWorld.x >= tb.minX && clickWorld.x <= tb.maxX &&
+                                clickWorld.y >= tb.minY && clickWorld.y <= tb.maxY) {
                                 clickedOnSelected = true;
                                 break;
                             }
@@ -2633,6 +3737,7 @@ canvas.onpointermove = (e) => {
             if (initialPinchDist > 0) {
                 const zoomFactor = dist / initialPinchDist;
                 screenZoom = Math.max(0.1, lastTouchZoom * zoomFactor);
+                markZoomActivity();
             }
 
             if (lastPinchCenter) {
@@ -2782,27 +3887,31 @@ canvas.onpointermove = (e) => {
         }
         else if (textToolState.action === 'resize_br') {
             textToolState.rect.w = Math.max(0.025, mousePos.x - textToolState.rect.x);
-            textToolState.rect.h = Math.max(0.025, mousePos.y - textToolState.rect.y);
+            const newH = Math.max(0.025, mousePos.y - textToolState.rect.y);
+            textToolState.manualHeight = (newH > (textToolState.lastRequiredHeight || 0) + 0.005) ? newH : 0;
         }
         else if (textToolState.action === 'resize_tr') {
             textToolState.rect.w = Math.max(0.025, mousePos.x - textToolState.rect.x);
-            let deltaY = textToolState.rect.y - mousePos.y;
-            textToolState.rect.y = mousePos.y;
-            textToolState.rect.h = Math.max(0.025, textToolState.rect.h + deltaY);
+            const bottom = textToolState.rect.y + textToolState.rect.h;
+            const newH = Math.max(0.025, bottom - mousePos.y);
+            textToolState.manualHeight = (newH > (textToolState.lastRequiredHeight || 0) + 0.005) ? newH : 0;
+            textToolState.rect.y = bottom - Math.max(newH, textToolState.lastRequiredHeight || 0);
         }
         else if (textToolState.action === 'resize_bl') {
-            let deltaX = textToolState.rect.x - mousePos.x;
-            textToolState.rect.x = mousePos.x;
-            textToolState.rect.w = Math.max(0.025, textToolState.rect.w + deltaX);
-            textToolState.rect.h = Math.max(0.025, mousePos.y - textToolState.rect.y);
+            const right = textToolState.rect.x + textToolState.rect.w;
+            textToolState.rect.w = Math.max(0.025, right - mousePos.x);
+            textToolState.rect.x = right - textToolState.rect.w;
+            const newH = Math.max(0.025, mousePos.y - textToolState.rect.y);
+            textToolState.manualHeight = (newH > (textToolState.lastRequiredHeight || 0) + 0.005) ? newH : 0;
         }
         else if (textToolState.action === 'resize_tl') {
-            let deltaX = textToolState.rect.x - mousePos.x;
-            let deltaY = textToolState.rect.y - mousePos.y;
-            textToolState.rect.x = mousePos.x;
-            textToolState.rect.y = mousePos.y;
-            textToolState.rect.w = Math.max(0.025, textToolState.rect.w + deltaX);
-            textToolState.rect.h = Math.max(0.025, textToolState.rect.h + deltaY);
+            const right = textToolState.rect.x + textToolState.rect.w;
+            const bottom = textToolState.rect.y + textToolState.rect.h;
+            textToolState.rect.w = Math.max(0.025, right - mousePos.x);
+            textToolState.rect.x = right - textToolState.rect.w;
+            const newH = Math.max(0.025, bottom - mousePos.y);
+            textToolState.manualHeight = (newH > (textToolState.lastRequiredHeight || 0) + 0.005) ? newH : 0;
+            textToolState.rect.y = bottom - Math.max(newH, textToolState.lastRequiredHeight || 0);
         }
         updateTextPreview();
     }
@@ -2873,7 +3982,7 @@ canvas.onpointermove = (e) => {
         }
         updateShapesPreview();
     }
-    if (tool === "select" && transformState.active && transformState.action && transformState.initialBox) {
+    if (transformState.active && transformState.action && transformState.initialBox) {
 
         if (!transformState.box) {
             transformState.active = false;
@@ -2898,6 +4007,12 @@ canvas.onpointermove = (e) => {
 
             for (const item of transformState.initialData) {
                 const obj = item.object;
+                if (obj.type === 'text') {
+                    const rx = item.startData.pos.x - initialBox.cx, ry = item.startData.pos.y - initialBox.cy;
+                    obj.pos.x = rnd(initialBox.cx + rx * cos - ry * sin);
+                    obj.pos.y = rnd(initialBox.cy + rx * sin + ry * cos);
+                    continue;
+                }
                 const initPts = item.startData.type === 'line' ? [item.startData.start, item.startData.end] : [item.startData.pos1, item.startData.pos2, item.startData.pos3, item.startData.pos4];
 
                 const newPts = initPts.map(p => {
@@ -2922,6 +4037,44 @@ canvas.onpointermove = (e) => {
 
             const signX = isRight ? 1 : (isLeft ? -1 : 0);
             const signY = isBottom ? 1 : (isTop ? -1 : 0);
+
+            if (isCorner && transformState.initialData.length === 1 && transformState.initialData[0].object.type === 'text') {
+                const item = transformState.initialData[0];
+                const obj = item.object;
+                const basePos = item.startData.pos;
+                const baseSize = (typeof item.startData.size === 'number' && item.startData.size > 0) ? item.startData.size : 10;
+                const u0 = item.startUnpadded || getTextBoundingBox(obj);
+
+                const isCenterScale = e.shiftKey;
+                const originLocalX = isCenterScale ? 0 : (signX === 1 ? -initialBox.w / 2 : initialBox.w / 2);
+                const originLocalY = isCenterScale ? 0 : (signY === 1 ? -initialBox.h / 2 : initialBox.h / 2);
+
+                const rawW = Math.max(0, isCenterScale ? localX * signX * 2 : (localX - originLocalX) * signX);
+                const rawH = Math.max(0, isCenterScale ? localY * signY * 2 : (localY - originLocalY) * signY);
+                const uScale = rawW / initialBox.w;
+                const vScale = rawH / initialBox.h;
+                const rawScale = Math.abs(uScale - 1) >= Math.abs(vScale - 1) ? uScale : vScale;
+
+                const newSize = Math.max(0.01, rnd(baseSize * rawScale));
+                const actualScale = newSize / baseSize;
+                obj.size = newSize;
+
+                if (isCenterScale) {
+                    obj.pos.x = rnd(initialBox.cx + (basePos.x - initialBox.cx) * actualScale);
+                    obj.pos.y = rnd(initialBox.cy + (basePos.y - initialBox.cy) * actualScale);
+                } else {
+                    const newPad = Math.max(0.015, newSize * WT_TEXT_SIZE_SCALE * 0.14);
+                    const originX = initialBox.cx + originLocalX;
+                    const originY = initialBox.cy + originLocalY;
+                    const edgeRelX = (signX === 1 ? u0.minX : u0.maxX) - basePos.x;
+                    const edgeRelY = (signY === 1 ? u0.minY : u0.maxY) - basePos.y;
+                    obj.pos.x = rnd(originX + signX * newPad - edgeRelX * actualScale);
+                    obj.pos.y = rnd(originY + signY * newPad - edgeRelY * actualScale);
+                }
+
+                transformState.box = getWTBoxFromTextObj(obj);
+                return;
+            }
 
             const isCenterScale = e.shiftKey && !isCorner;
 
@@ -2969,6 +4122,19 @@ canvas.onpointermove = (e) => {
 
             for (const item of transformState.initialData) {
                 const obj = item.object;
+                if (obj.type === 'text') {
+                    const pdx = item.startData.pos.x - initialBox.cx, pdy = item.startData.pos.y - initialBox.cy;
+                    const pLocalX = pdx * Math.cos(initialBox.angle) + pdy * Math.sin(initialBox.angle);
+                    const pLocalY = -pdx * Math.sin(initialBox.angle) + pdy * Math.cos(initialBox.angle);
+                    const scaledLocalX = (pLocalX - originLocalX) * sxFactor;
+                    const scaledLocalY = (pLocalY - originLocalY) * syFactor;
+                    obj.pos.x = rnd(originWorldX + scaledLocalX * Math.cos(initialBox.angle) - scaledLocalY * Math.sin(initialBox.angle));
+                    obj.pos.y = rnd(originWorldY + scaledLocalX * Math.sin(initialBox.angle) + scaledLocalY * Math.cos(initialBox.angle));
+                    const sizeFactor = (signX !== 0 && signY !== 0) ? (sxFactor + syFactor) / 2 : (signY !== 0 ? syFactor : sxFactor);
+                    const baseSize = (typeof item.startData.size === 'number' && item.startData.size > 0) ? item.startData.size : 10;
+                    obj.size = Math.max(0.0001, rnd(baseSize * sizeFactor));
+                    continue;
+                }
                 const initPts = item.startData.type === 'line' ? [item.startData.start, item.startData.end] : [item.startData.pos1, item.startData.pos2, item.startData.pos3, item.startData.pos4];
 
                 const newPts = initPts.map(p => {
@@ -3011,6 +4177,9 @@ canvas.onpointermove = (e) => {
                 else if (centerPullSource === 1) { object.pos2.x = rnd(targetPos.x); object.pos2.y = rnd(targetPos.y); }
                 else if (centerPullSource === 2) { object.pos3.x = rnd(targetPos.x); object.pos3.y = rnd(targetPos.y); }
                 else if (centerPullSource === 3) { object.pos4.x = rnd(targetPos.x); object.pos4.y = rnd(targetPos.y); }
+            } else if (object.type === "text") {
+                object.pos.x = rnd(targetPos.x);
+                object.pos.y = rnd(targetPos.y);
             }
         } else {
             if (object.type === "line") {
@@ -3021,6 +4190,9 @@ canvas.onpointermove = (e) => {
                 else if (centerPullSource === 1) { object.pos2.x = rnd(mousePos.x); object.pos2.y = rnd(mousePos.y); }
                 else if (centerPullSource === 2) { object.pos3.x = rnd(mousePos.x); object.pos3.y = rnd(mousePos.y); }
                 else if (centerPullSource === 3) { object.pos4.x = rnd(mousePos.x); object.pos4.y = rnd(mousePos.y); }
+            } else if (object.type === "text") {
+                object.pos.x = rnd(mousePos.x);
+                object.pos.y = rnd(mousePos.y);
             }
         }
     }
@@ -3059,6 +4231,12 @@ canvas.onpointermove = (e) => {
                         }
 
                         break;
+
+                    case "text":
+                        if (index === 0) object.pos.x = rnd(object.pos.x + pullMovement.x);
+                        else if (index === 1) object.pos.y = rnd(object.pos.y + pullMovement.y);
+
+                        break;
                 }
             }
 
@@ -3083,10 +4261,6 @@ canvas.onpointermove = (e) => {
         for (const item of dragObjectsData) {
             const obj = item.object;
             moveObject(obj, delta);
-        }
-
-        if (selectedObjectsSet.size > 0) {
-            updateSelectionInfo();
         }
         return;
     }
@@ -3311,8 +4485,10 @@ canvas.onpointerup = (e) => {
                 }
                 lassoPoints = [];
             }
+            if (typeof refreshObjectsList === 'function') refreshObjectsList();
+            invalidateStaticSceneCache();
         }
-        if (tool === "select" && transformState.active) {
+        if (transformState.active) {
             pushEvent("move_multiple", {
                 objectsData: transformState.initialData.map(item => ({
                     id: item.id,
@@ -3321,12 +4497,19 @@ canvas.onpointerup = (e) => {
                 }))
             });
 
+            if (selectedId !== null && selectedObjectsSet.size === 0 && typeof showInfo === 'function') {
+                showInfo(selectedId);
+            }
+            if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
+
             transformState.active = false;
             transformState.action = null;
             transformState.initialData = [];
 
-            if (transformState.box) {
+            if (transformState.box && selectedObjectsSet.size > 0) {
                 transformState.selectedIdsHash = Array.from(selectedObjectsSet).sort().join(',');
+            } else {
+                transformState.box = null;
             }
             return;
         }
@@ -3356,6 +4539,7 @@ onwheel = (e) => {
         screenZoom /= 1.1;
         if (screenZoom <= 0.1) screenZoom = 0.1;
     }
+    markZoomActivity();
 
     if (tool === 'hatch' && typeof hatchBrushEnabled !== 'undefined' && hatchBrushEnabled && typeof updateHatchBrushPreview === 'function') {
         updateHatchBrushPreview();
@@ -3388,13 +4572,16 @@ function isValidCanvasObject(obj) {
             obj[k] && typeof obj[k].x === "number" && typeof obj[k].y === "number"
         );
     }
+    if (obj.type === "text") {
+        return obj.pos && typeof obj.pos.x === "number" && typeof obj.pos.y === "number";
+    }
     return false;
 }
 
 function getObjectPoints(obj) {
-    return obj.type === "line"
-        ? [obj.start, obj.end]
-        : [obj.pos1, obj.pos2, obj.pos3, obj.pos4];
+    if (obj.type === "line") return [obj.start, obj.end];
+    if (obj.type === "text") return [obj.pos];
+    return [obj.pos1, obj.pos2, obj.pos3, obj.pos4];
 }
 
 function hasValidClipboard() {
@@ -3465,6 +4652,8 @@ function pasteObjectsAtCenter(targetWorldPos) {
             obj.name = lang.line + " " + objIdStr;
         } else if (obj.type === "quad") {
             obj.name = lang.quad + " " + objIdStr;
+        } else if (obj.type === "text") {
+            obj.name = (lang.textObj || "Текст") + " " + objIdStr;
         }
 
         moveObject(obj, delta);
@@ -3521,6 +4710,127 @@ function getContextMenuElement() {
     return menu;
 }
 
+function getSelectedTextZOrderInfo() {
+    const selIds = getSelectedObjectsIds();
+    if (selIds.length === 0) return null;
+
+    const selSet = new Set();
+    const selBoxes = [];
+    const selLayers = new Set();
+    for (let i = 0; i < selIds.length; i++) {
+        const id = selIds[i];
+        const obj = objects.get(id);
+        if (!obj || obj.type !== 'text') return null;
+        selSet.add(id);
+        selBoxes.push(getTextBoundingBox(obj));
+        selLayers.add(obj.layer || 1);
+    }
+
+    const entries = Array.from(objects.entries());
+    const selIndices = [];
+    const orderedSelIds = [];
+    const overIndices = [];
+
+    for (let i = 0; i < entries.length; i++) {
+        const [id, obj] = entries[i];
+        if (!obj) continue;
+        if (selSet.has(id)) {
+            selIndices.push(i);
+            orderedSelIds.push(id);
+            continue;
+        }
+        if (obj.type !== 'text') continue;
+        const lid = obj.layer || 1;
+        if (!selLayers.has(lid)) continue;
+        if (typeof isLayerVisible === 'function' && !isLayerVisible(lid)) continue;
+
+        const box = getTextBoundingBox(obj);
+        let intersects = false;
+        for (let b = 0; b < selBoxes.length; b++) {
+            const sb = selBoxes[b];
+            if (box.minX <= sb.maxX && box.maxX >= sb.minX && box.minY <= sb.maxY && box.maxY >= sb.minY) {
+                intersects = true;
+                break;
+            }
+        }
+        if (intersects) overIndices.push(i);
+    }
+
+    if (selIndices.length === 0) return null;
+    const minSelIdx = selIndices[0];
+    const maxSelIdx = selIndices[selIndices.length - 1];
+    const canUp = overIndices.some(idx => idx > minSelIdx);
+    const canDown = overIndices.some(idx => idx < maxSelIdx);
+
+    return { entries, selSet, orderedSelIds, minSelIdx, maxSelIdx, overIndices, canUp, canDown };
+}
+
+function reorderSelectedTexts(action) {
+    const info = getSelectedTextZOrderInfo();
+    if (!info) return;
+
+    const { entries, selSet, orderedSelIds, minSelIdx, maxSelIdx, overIndices, canUp, canDown } = info;
+    for (let i = 0; i < orderedSelIds.length; i++) {
+        const obj = objects.get(orderedSelIds[i]);
+        if (obj && typeof isLayerLocked === 'function' && isLayerLocked(obj.layer || 1)) {
+            if (typeof notifyLayerLocked === 'function') notifyLayerLocked();
+            return;
+        }
+    }
+
+    let insertBeforeIdx = -1;
+    let insertAfterIdx = -1;
+
+    if (action === 'bringToFront') {
+        if (!canUp) return;
+        insertAfterIdx = overIndices[overIndices.length - 1];
+    } else if (action === 'bringForward') {
+        if (!canUp) return;
+        let nextIdx = overIndices.find(idx => idx > maxSelIdx);
+        if (nextIdx === undefined) nextIdx = overIndices.find(idx => idx > minSelIdx);
+        if (nextIdx === undefined) return;
+        insertAfterIdx = nextIdx;
+    } else if (action === 'sendBackward') {
+        if (!canDown) return;
+        let prevIdx = -1;
+        for (let i = overIndices.length - 1; i >= 0; i--) {
+            if (overIndices[i] < minSelIdx) { prevIdx = overIndices[i]; break; }
+        }
+        if (prevIdx === -1) {
+            for (let i = overIndices.length - 1; i >= 0; i--) {
+                if (overIndices[i] < maxSelIdx) { prevIdx = overIndices[i]; break; }
+            }
+        }
+        if (prevIdx === -1) return;
+        insertBeforeIdx = prevIdx;
+    } else if (action === 'sendToBack') {
+        if (!canDown) return;
+        insertBeforeIdx = overIndices[0];
+    } else {
+        return;
+    }
+
+    const prevOrder = new Array(entries.length);
+    const newOrder = [];
+    for (let i = 0; i < entries.length; i++) {
+        const id = entries[i][0];
+        prevOrder[i] = id;
+        if (selSet.has(id)) continue;
+        if (insertBeforeIdx === i) {
+            for (let k = 0; k < orderedSelIds.length; k++) newOrder.push(orderedSelIds[k]);
+        }
+        newOrder.push(id);
+        if (insertAfterIdx === i) {
+            for (let k = 0; k < orderedSelIds.length; k++) newOrder.push(orderedSelIds[k]);
+        }
+    }
+
+    if (typeof applyObjectsOrder === 'function') applyObjectsOrder(newOrder);
+    if (typeof pushEvent === 'function') pushEvent('reorder', { prevOrder, newOrder });
+    invalidateStaticSceneCache();
+    if (typeof refreshObjectsList === 'function') refreshObjectsList();
+}
+
 function handleContextMenuAction(action) {
     switch (action) {
         case 'delete': {
@@ -3534,6 +4844,13 @@ function handleContextMenuAction(action) {
         case 'paste': {
             const target = contextMenuOpenedAtCanvasPos || { x: screenPos.x, y: screenPos.y };
             pasteObjectsAtCenter(target);
+            break;
+        }
+        case 'bringToFront':
+        case 'bringForward':
+        case 'sendBackward':
+        case 'sendToBack': {
+            reorderSelectedTexts(action);
             break;
         }
         case 'undo': {
@@ -3569,15 +4886,27 @@ function updateContextMenuState() {
     const hasClipboard = hasValidClipboard();
     const canUndo = typeof events !== 'undefined' && events.length > 0;
     const canRedo = typeof redoEvents !== 'undefined' && redoEvents.length > 0;
+    const zInfo = getSelectedTextZOrderInfo();
+    const showZOrder = zInfo !== null;
 
     const deleteBtn = contextMenuEl.querySelector('[data-action="delete"]');
     const copyBtn = contextMenuEl.querySelector('[data-action="copy"]');
     const pasteBtn = contextMenuEl.querySelector('[data-action="paste"]');
+    const zSep = contextMenuEl.querySelector('#ctxZOrderSep');
+    const frontBtn = contextMenuEl.querySelector('[data-action="bringToFront"]');
+    const forwardBtn = contextMenuEl.querySelector('[data-action="bringForward"]');
+    const backwardBtn = contextMenuEl.querySelector('[data-action="sendBackward"]');
+    const backBtn = contextMenuEl.querySelector('[data-action="sendToBack"]');
     const undoBtn = contextMenuEl.querySelector('[data-action="undo"]');
     const redoBtn = contextMenuEl.querySelector('[data-action="redo"]');
 
     if (deleteBtn) deleteBtn.style.display = hasSelection ? 'flex' : 'none';
     if (copyBtn) copyBtn.style.display = hasSelection ? 'flex' : 'none';
+    if (zSep) zSep.style.display = showZOrder ? 'block' : 'none';
+    if (frontBtn) { frontBtn.style.display = showZOrder ? 'flex' : 'none'; setMenuItemEnabled(frontBtn, showZOrder && zInfo.canUp); }
+    if (forwardBtn) { forwardBtn.style.display = showZOrder ? 'flex' : 'none'; setMenuItemEnabled(forwardBtn, showZOrder && zInfo.canUp); }
+    if (backwardBtn) { backwardBtn.style.display = showZOrder ? 'flex' : 'none'; setMenuItemEnabled(backwardBtn, showZOrder && zInfo.canDown); }
+    if (backBtn) { backBtn.style.display = showZOrder ? 'flex' : 'none'; setMenuItemEnabled(backBtn, showZOrder && zInfo.canDown); }
 
     setMenuItemEnabled(pasteBtn, hasClipboard);
     setMenuItemEnabled(undoBtn, canUndo);
@@ -3730,6 +5059,7 @@ function reconcileSelectionAfterHistoryChange() {
     }
 
     if (typeof updateSelectionInfo === 'function') updateSelectionInfo();
+    invalidateStaticSceneCache();
 }
 
 if (typeof popEvent === 'function') {

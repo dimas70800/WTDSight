@@ -1,10 +1,67 @@
 const saver = el("saver");
 
+function compactTextColor(c) {
+    if (!c || typeof c !== "object") return undefined;
+    const r = Math.max(0, Math.min(255, Math.round(c.r ?? 0)));
+    const g = Math.max(0, Math.min(255, Math.round(c.g ?? 0)));
+    const b = Math.max(0, Math.min(255, Math.round(c.b ?? 0)));
+    const a = c.a === undefined ? 255 : Math.max(0, Math.min(255, Math.round(c.a)));
+    if (a !== 255) return { r, g, b, a };
+    if (r === 0 && g === 0 && b === 0) return undefined;
+    return '#' + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1);
+}
+
+function normalizeLoadedObject(id, obj) {
+    if (!obj || typeof obj !== "object") return obj;
+    obj.selected = false;
+    if (obj.layer === undefined || obj.layer === null) obj.layer = 1;
+    if (obj.type === "text") {
+        if (!obj.name) {
+            obj.name = ((typeof lang !== "undefined" && lang.textObj) ? lang.textObj : "Текст") + " " + id;
+        }
+        if (obj.size === undefined || obj.size === null) obj.size = 10;
+        if (obj.align === undefined || obj.align === null) obj.align = 0;
+        if (obj.move === undefined) obj.move = false;
+        if (obj.highlight === undefined) obj.highlight = false;
+        if (typeof obj.color === "string" && /^#[0-9a-fA-F]{6}$/.test(obj.color)) {
+            const hex = obj.color;
+            obj.color = {
+                r: parseInt(hex.slice(1, 3), 16),
+                g: parseInt(hex.slice(3, 5), 16),
+                b: parseInt(hex.slice(5, 7), 16),
+                a: 255
+            };
+        } else if (!obj.color || typeof obj.color !== "object") {
+            obj.color = { r: 0, g: 0, b: 0, a: 255 };
+        } else if (obj.color.a === undefined) {
+            obj.color.a = 255;
+        }
+    }
+    return obj;
+}
+
 function formSaveData() {
     const data = {};
     for (const [id, obj] of objects) {
         if (!obj) continue;
         const layerId = obj.layer || 1;
+        if (obj.type === "text") {
+            const slim = {
+                type: "text",
+                text: obj.text,
+                pos: obj.pos,
+                size: obj.size
+            };
+            if (obj.name && !/^(Текст|Text)\s+\d+$/i.test(obj.name)) slim.name = obj.name;
+            const c = compactTextColor(obj.color);
+            if (c !== undefined) slim.color = c;
+            if ((obj.align || 0) !== 0) slim.align = obj.align;
+            if (obj.move) slim.move = true;
+            if (obj.highlight) slim.highlight = true;
+            if (layerId !== 1) slim.layer = layerId;
+            data[id] = slim;
+            continue;
+        }
         data[id] = {
             ...obj,
             layer: layerId
@@ -74,6 +131,9 @@ function loadFromFile(e) {
 function load(rawData, forceReplace = false) {
     const replace = forceReplace || document.getElementById("replaceObjectsOnLoad")?.checked !== false;
     const loadedMap = new Map(Object.entries(JSON.parse(rawData)));
+    for (const [id, obj] of loadedMap) {
+        normalizeLoadedObject(id, obj);
+    }
 
     if (replace) {
         objects = loadedMap;
@@ -82,12 +142,19 @@ function load(rawData, forceReplace = false) {
     } else {
         for (const [_, obj] of loadedMap) {
             const newId = nextId().toString();
+            if (obj && obj.type === "text" && /^(Текст|Text)\s+\d+$/i.test(obj.name || "")) {
+                obj.name = ((typeof lang !== "undefined" && lang.textObj) ? lang.textObj : "Текст") + " " + newId;
+            }
             objects.set(newId, obj);
         }
     }
     
     if (typeof hookObjectsSet === 'function') {
         hookObjectsSet();
+    }
+    if (typeof hookRenderCacheOnObjects === 'function') {
+        hookRenderCacheOnObjects(objects);
+        if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
     }
     if (typeof syncLayersFromObjects === 'function') {
         syncLayersFromObjects(replace);
@@ -137,6 +204,7 @@ function loadFromBlk(text) {
  
     const linesBlock = extractBlock(text, "drawLines");
     const quadsBlock = extractBlock(text, "drawQuads");
+    const textsBlock = extractBlock(text, "drawTexts");
  
     const lineBlockPattern = /line\s*\{[^}]*\}/gi;
     const lineBlocks = linesBlock.match(lineBlockPattern) || [];
@@ -180,6 +248,46 @@ function loadFromBlk(text) {
             idx++;
         }
     }
+
+    const textBlocks = textsBlock.match(/text\s*\{[^}]*\}/gi) || [];
+
+    for (const block of textBlocks) {
+        const textMatch = block.match(/text:t\s*=\s*"((?:[^"\\]|\\.)*)"/i);
+        const posMatch = block.match(/pos:p2\s*=\s*(-?\d+\.?\d*(?:[eE][-+]?\d+)?)\s*,\s*(-?\d+\.?\d*(?:[eE][-+]?\d+)?)/i);
+        if (!textMatch || !posMatch) continue;
+
+        const textThousandth = /thousandth\s*:\s*b\s*=\s*(yes|true)/i.test(block);
+        const scale = textThousandth ? 0.001 : 1;
+        const alignMatch = block.match(/align:i\s*=\s*(-?\d+)/i);
+        const moveMatch = block.match(/move:b\s*=\s*(yes|true|no|false)/i);
+        const sizeMatch = block.match(/size:r\s*=\s*(-?\d+\.?\d*(?:[eE][-+]?\d+)?)/i);
+        const colorMatch = block.match(/color:c\s*=\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+        const hlMatch = block.match(/highlight:b\s*=\s*(yes|true|no|false)/i);
+
+        const unescapedText = textMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+        const parsedColor = colorMatch
+            ? {
+                r: Math.max(0, Math.min(255, parseInt(colorMatch[1], 10))),
+                g: Math.max(0, Math.min(255, parseInt(colorMatch[2], 10))),
+                b: Math.max(0, Math.min(255, parseInt(colorMatch[3], 10))),
+                a: Math.max(0, Math.min(255, parseInt(colorMatch[4], 10)))
+            }
+            : { r: 255, g: 255, b: 255, a: 255 };
+
+        newObjects.set(String(idx), {
+            name: (typeof lang !== 'undefined' && lang.textObj ? lang.textObj : "Текст") + " " + idx,
+            type: "text",
+            text: unescapedText,
+            pos: { x: applyScale(posMatch[1], scale), y: applyScale(posMatch[2], scale) },
+            size: sizeMatch ? parseFloat(sizeMatch[1]) : 10,
+            align: alignMatch ? parseInt(alignMatch[1], 10) : 0,
+            move: moveMatch ? /^(yes|true)$/i.test(moveMatch[1]) : false,
+            color: parsedColor,
+            highlight: hlMatch ? /^(yes|true)$/i.test(hlMatch[1]) : false,
+            selected: false
+        });
+        idx++;
+    }
  
     if (newObjects.size === 0) {
         alert('Не найдено объектов для импорта. Проверьте формат BLK файла.');
@@ -201,6 +309,10 @@ function loadFromBlk(text) {
  
     if (typeof hookObjectsSet === 'function') {
         hookObjectsSet();
+    }
+    if (typeof hookRenderCacheOnObjects === 'function') {
+        hookRenderCacheOnObjects(objects);
+        if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
     }
     if (typeof syncLayersFromObjects === 'function') {
         syncLayersFromObjects(replace);

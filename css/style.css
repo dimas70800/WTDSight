@@ -1439,6 +1439,47 @@ option:checked {
     width: 100%;
 }
 
+#wtSpecialSymbolsPanel.collapsed .layers-collapse-icon {
+    transform: rotate(-90deg);
+}
+
+#wtSpecialSymbolsPanel.collapsed .wt-symbols-body {
+    display: none;
+}
+
+.wt-symbols-body {
+    width: 100%;
+}
+
+.wt-symbols-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    width: 100%;
+}
+
+.wt-symbol-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 36px;
+    padding: 0;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+}
+
+.wt-symbol-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.3);
+}
+
+.wt-symbol-glyph {
+    font-family: 'WTPTSans', 'WTSymbols', sans-serif;
+    font-size: 20px;
+    line-height: 1;
+    pointer-events: none;
+}
+
 .layers-list-container {
     width: 100%;
     display: flex;
@@ -1801,6 +1842,21 @@ option:checked {
 
 .tool-guide-ripple.animate {
     animation: tgRippleSpread 0.45s cubic-bezier(0.1, 0.8, 0.25, 1) forwards;
+}
+
+@font-face {
+    font-family: 'WTPTSans';
+    src: url('../fonts/PTSans-Regular.ttf') format('truetype');
+    font-weight: normal;
+    font-style: normal;
+}
+
+@font-face {
+    font-family: 'WTSymbols';
+    src: url('../fonts/symbols_skyquake.ttf') format('truetype');
+    font-weight: normal;
+    font-style: normal;
+    unicode-range: U+2577, U+252A;
 }
 
 @keyframes tgRippleSpread {

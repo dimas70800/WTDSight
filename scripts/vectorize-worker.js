@@ -1,25 +1,42 @@
-self.importScripts('opencv.js');
-self.importScripts('potrace-plus.min.js');
-self.importScripts('clipper.js');
-self.importScripts('earcut.min.js');
-const potracePlus = self['potrace-plus'];
-const earcutTriangulate = self.earcut?.default || self.earcut;
-
+let potracePlus = null;
+let earcutTriangulate = null;
+let libsLoaded = false;
 let cvReady = false;
 let messageQueue = [];
 
-cv.onRuntimeInitialized = () => {
-    cvReady = true;
-    while (messageQueue.length > 0) {
-        processMessage(messageQueue.shift());
-    }
-};
+function ensureVectorLibs() {
+    if (libsLoaded) return;
+    libsLoaded = true;
+    self.importScripts('opencv.js');
+    self.importScripts('potrace-plus.min.js');
+    self.importScripts('clipper.js');
+    self.importScripts('earcut.min.js');
+    potracePlus = self['potrace-plus'];
+    earcutTriangulate = self.earcut?.default || self.earcut;
+    cv.onRuntimeInitialized = () => {
+        cvReady = true;
+        while (messageQueue.length > 0) {
+            processMessage(messageQueue.shift());
+        }
+    };
+}
 
 self.onmessage = function (e) {
+    const data = e.data;
+    if (data && data.type === 'process_text_color') {
+        try {
+            runTextColorGeneration(data.imageData, data.params || {});
+        } catch (err) {
+            self.postMessage({ type: 'error', error: err.message || String(err) });
+        }
+        return;
+    }
+
+    ensureVectorLibs();
     if (!cvReady) {
-        messageQueue.push(e.data);
+        messageQueue.push(data);
     } else {
-        processMessage(e.data);
+        processMessage(data);
     }
 };
 
@@ -1373,4 +1390,623 @@ function extractPathsFromBinary(edgesMat) {
         }
     }
     return paths;
+}
+
+function runTextColorGeneration(imageData, params) {
+    const W = imageData.width;
+    const H = imageData.height;
+    const targetData = imageData.data;
+
+    const targetBudget = Math.max(1, parseInt(params.budget, 10) || 4000);
+    const edgeSensitivity = Math.max(0.1, parseFloat(params.edgeSensitivity) || 1.0);
+    const clampToRect = params.clampToRect !== false;
+    const candidatesPerStep = 30;
+    const mutationsPerStep = 50;
+    const yieldInterval = 60;
+
+    let hasAlpha = false;
+    for (let y = 0; y < H; y += 2) {
+        for (let x = 0; x < W; x += 2) {
+            if (targetData[(y * W + x) * 4 + 3] < 240) {
+                hasAlpha = true;
+                break;
+            }
+        }
+        if (hasAlpha) break;
+    }
+
+    const ALPHA_THRESHOLD = 96;
+    const solidMask = new Uint8Array(W * H);
+    const solidPixels = [];
+    for (let i = 0; i < W * H; i++) {
+        const isSolid = (!hasAlpha || targetData[i * 4 + 3] >= ALPHA_THRESHOLD) ? 1 : 0;
+        solidMask[i] = isSolid;
+        if (isSolid) solidPixels.push(i);
+    }
+
+    if (solidPixels.length === 0) {
+        self.postMessage({ type: 'done', elements: [], count: 0 });
+        return;
+    }
+
+    const canvasBuffer = new Uint8ClampedArray(W * H * 4);
+    const sealedMask = hasAlpha ? new Uint8Array(W * H) : null;
+
+    if (!hasAlpha) {
+        let totalR = 0, totalG = 0, totalB = 0;
+        const totalPixels = W * H;
+        for (let i = 0; i < targetData.length; i += 4) {
+            totalR += targetData[i];
+            totalG += targetData[i + 1];
+            totalB += targetData[i + 2];
+        }
+        const avgR = (totalR / totalPixels) | 0;
+        const avgG = (totalG / totalPixels) | 0;
+        const avgB = (totalB / totalPixels) | 0;
+        for (let i = 0; i < canvasBuffer.length; i += 4) {
+            canvasBuffer[i] = avgR;
+            canvasBuffer[i + 1] = avgG;
+            canvasBuffer[i + 2] = avgB;
+            canvasBuffer[i + 3] = 255;
+        }
+    }
+
+    let alphaDistMap = null;
+    if (hasAlpha) {
+        alphaDistMap = new Float32Array(W * H);
+        const INF = 1e6;
+        for (let y = 0; y < H; y++) {
+            const row = y * W;
+            for (let x = 0; x < W; x++) {
+                const idx = row + x;
+                if (!solidMask[idx]) {
+                    alphaDistMap[idx] = 0;
+                } else if (clampToRect) {
+                    const borderD = Math.min(x + 1, W - x, y + 1, H - y);
+                    alphaDistMap[idx] = Math.min(INF, borderD);
+                } else {
+                    alphaDistMap[idx] = INF;
+                }
+            }
+        }
+        for (let y = 0; y < H; y++) {
+            const row = y * W;
+            for (let x = 0; x < W; x++) {
+                const idx = row + x;
+                if (alphaDistMap[idx] > 0) {
+                    let d = alphaDistMap[idx];
+                    if (x > 0) d = Math.min(d, alphaDistMap[idx - 1] + 1);
+                    if (y > 0) {
+                        d = Math.min(d, alphaDistMap[idx - W] + 1);
+                        if (x > 0) d = Math.min(d, alphaDistMap[idx - W - 1] + 1.414);
+                        if (x < W - 1) d = Math.min(d, alphaDistMap[idx - W + 1] + 1.414);
+                    }
+                    alphaDistMap[idx] = d;
+                }
+            }
+        }
+        for (let y = H - 1; y >= 0; y--) {
+            const row = y * W;
+            for (let x = W - 1; x >= 0; x--) {
+                const idx = row + x;
+                if (alphaDistMap[idx] > 0) {
+                    let d = alphaDistMap[idx];
+                    if (x < W - 1) d = Math.min(d, alphaDistMap[idx + 1] + 1);
+                    if (y < H - 1) {
+                        d = Math.min(d, alphaDistMap[idx + W] + 1);
+                        if (x < W - 1) d = Math.min(d, alphaDistMap[idx + W + 1] + 1.414);
+                        if (x > 0) d = Math.min(d, alphaDistMap[idx + W - 1] + 1.414);
+                    }
+                    alphaDistMap[idx] = d;
+                }
+            }
+        }
+    }
+
+    const edgeMap = new Uint8Array(W * H);
+    const edgePixels = [];
+    const lum = (idx) => (targetData[idx] * 77 + targetData[idx + 1] * 150 + targetData[idx + 2] * 29) >> 8;
+
+    for (let y = 1; y < H - 1; y++) {
+        const rowAbove = (y - 1) * W;
+        const rowCurr = y * W;
+        const rowBelow = (y + 1) * W;
+        for (let x = 1; x < W - 1; x++) {
+            const pIdx = rowCurr + x;
+            if (hasAlpha && !solidMask[pIdx]) continue;
+
+            const cLum = lum(pIdx * 4);
+            const sLum = (pi) => (!hasAlpha || solidMask[pi]) ? lum(pi * 4) : cLum;
+
+            const p00 = sLum(rowAbove + x - 1);
+            const p01 = sLum(rowAbove + x);
+            const p02 = sLum(rowAbove + x + 1);
+            const p10 = sLum(rowCurr + x - 1);
+            const p12 = sLum(rowCurr + x + 1);
+            const p20 = sLum(rowBelow + x - 1);
+            const p21 = sLum(rowBelow + x);
+            const p22 = sLum(rowBelow + x + 1);
+
+            const gx = (p02 + 2 * p12 + p22) - (p00 + 2 * p10 + p20);
+            const gy = (p20 + 2 * p21 + p22) - (p00 + 2 * p01 + p02);
+            const mag = Math.min(255, (Math.abs(gx) + Math.abs(gy)) >> 2);
+            edgeMap[pIdx] = mag;
+            if (mag > 15) {
+                edgePixels.push(pIdx);
+            }
+        }
+    }
+
+    const margin = hasAlpha ? 0.25 : Math.max(3, Math.floor(Math.min(W, H) * 0.015));
+    const alphaMargin = 0.42;
+    const insetStart = 9.0;
+
+    function getMaxAllowedRadius(x, y, currentMaxR, extraInset = 0) {
+        let limit = currentMaxR;
+        if (clampToRect) {
+            const edgeLimit = Math.min(
+                x + margin,
+                (W - 1 - x) + margin,
+                y + margin,
+                (H - 1 - y) + margin
+            );
+            limit = Math.min(limit, edgeLimit);
+        }
+        if (hasAlpha && alphaDistMap) {
+            const d = alphaDistMap[y * W + x];
+            let alphaLimit;
+            if (d <= insetStart) {
+                alphaLimit = d + alphaMargin;
+            } else {
+                const inset = Math.min(2.4, (d - insetStart) * 0.20);
+                alphaLimit = Math.max(insetStart + alphaMargin, d - inset);
+            }
+            if (extraInset > 0) {
+                alphaLimit = Math.max(1, alphaLimit - extraInset);
+            }
+            limit = Math.min(limit, alphaLimit);
+        }
+        return Math.max(1, limit);
+    }
+
+    function getCoreRadius(r) {
+        return r <= 1.3 ? Math.max(0.75, r * 0.82) : Math.max(0.95, r * 0.88 - 0.14);
+    }
+
+    function evaluateCircle(cx, cy, rad, uncovErr = 12000) {
+        const ir = Math.ceil(rad);
+        const y0 = Math.max(0, cy - ir);
+        const y1 = Math.min(H - 1, cy + ir);
+        const x0 = Math.max(0, cx - ir);
+        const x1 = Math.min(W - 1, cx + ir);
+        const r2 = rad * rad;
+
+        let sumT_R = 0, sumT_G = 0, sumT_B = 0;
+        let sumC2_2TC = 0;
+        let count = 0;
+        let transparentPixels = 0;
+
+        for (let y = y0; y <= y1; y++) {
+            const dy2 = (y - cy) * (y - cy);
+            const rowIdx = y * W;
+            for (let x = x0; x <= x1; x++) {
+                if ((x - cx) * (x - cx) + dy2 <= r2) {
+                    const pIdx = rowIdx + x;
+                    if (hasAlpha && !solidMask[pIdx]) {
+                        transparentPixels++;
+                        continue;
+                    }
+
+                    const idx = pIdx * 4;
+                    const tr = targetData[idx];
+                    const tg = targetData[idx + 1];
+                    const tb = targetData[idx + 2];
+
+                    sumT_R += tr;
+                    sumT_G += tg;
+                    sumT_B += tb;
+
+                    if (hasAlpha && canvasBuffer[idx + 3] === 0) {
+                        sumC2_2TC += uncovErr - (tr * tr + tg * tg + tb * tb);
+                    } else {
+                        const cr = canvasBuffer[idx];
+                        const cg = canvasBuffer[idx + 1];
+                        const cb = canvasBuffer[idx + 2];
+                        sumC2_2TC += (cr * cr - 2 * tr * cr) +
+                                     (cg * cg - 2 * tg * cg) +
+                                     (cb * cb - 2 * tb * cb);
+                    }
+                    count++;
+                }
+            }
+        }
+
+        if (count < 1) return -1e9;
+        const penalty = hasAlpha ? transparentPixels * 250 : 0;
+        return sumC2_2TC + (sumT_R * sumT_R + sumT_G * sumT_G + sumT_B * sumT_B) / count - penalty;
+    }
+
+    function stampCircle(cx, cy, rad, onlyUncovered = false) {
+        const ir = Math.ceil(rad);
+        const y0 = Math.max(0, cy - ir);
+        const y1 = Math.min(H - 1, cy + ir);
+        const x0 = Math.max(0, cx - ir);
+        const x1 = Math.min(W - 1, cx + ir);
+        const r2 = rad * rad;
+
+        let sumR = 0, sumG = 0, sumB = 0, weightSum = 0;
+        for (let y = y0; y <= y1; y++) {
+            const dy2 = (y - cy) * (y - cy);
+            const rowIdx = y * W;
+            for (let x = x0; x <= x1; x++) {
+                if ((x - cx) * (x - cx) + dy2 <= r2) {
+                    const pIdx = rowIdx + x;
+                    if (hasAlpha && !solidMask[pIdx]) continue;
+                    const idx = pIdx * 4;
+                    const w = hasAlpha ? targetData[idx + 3] : 255;
+                    sumR += targetData[idx] * w;
+                    sumG += targetData[idx + 1] * w;
+                    sumB += targetData[idx + 2] * w;
+                    weightSum += w;
+                }
+            }
+        }
+
+        if (weightSum === 0) return null;
+
+        const avgR = Math.round(sumR / weightSum);
+        const avgG = Math.round(sumG / weightSum);
+        const avgB = Math.round(sumB / weightSum);
+        const rCore = getCoreRadius(rad);
+        const rCore2 = rCore * rCore;
+
+        for (let y = y0; y <= y1; y++) {
+            const dy2 = (y - cy) * (y - cy);
+            const rowIdx = y * W;
+            for (let x = x0; x <= x1; x++) {
+                const d2 = (x - cx) * (x - cx) + dy2;
+                if (d2 <= r2) {
+                    const pIdx = rowIdx + x;
+                    if (hasAlpha && !solidMask[pIdx]) continue;
+                    const idx = pIdx * 4;
+                    if (sealedMask && d2 <= rCore2) {
+                        sealedMask[pIdx] = 1;
+                    }
+                    if (onlyUncovered && canvasBuffer[idx + 3] !== 0) continue;
+                    canvasBuffer[idx] = avgR;
+                    canvasBuffer[idx + 1] = avgG;
+                    canvasBuffer[idx + 2] = avgB;
+                    canvasBuffer[idx + 3] = 255;
+                }
+            }
+        }
+
+        return [avgR, avgG, avgB];
+    }
+
+    function makeElement(cx, cy, r, col) {
+        return {
+            nx: cx / W,
+            ny: cy / H,
+            nr: r / W,
+            r: col[0],
+            g: col[1],
+            b: col[2]
+        };
+    }
+
+    let uncovPool = [];
+    function refreshUncovPool() {
+        uncovPool = [];
+        for (let i = 0; i < solidPixels.length; i++) {
+            const p = solidPixels[i];
+            if (canvasBuffer[p * 4 + 3] === 0) {
+                uncovPool.push(p);
+            }
+        }
+    }
+
+    const baseEdgeWeight = Math.min(0.85, 0.55 * edgeSensitivity);
+    function runTextColorStep(maxR, edgeWeight, progress, targetList, uncovErr = 12000, uncovSampleWeight = 0) {
+        const minR = 1;
+        let bestCx = 0, bestCy = 0, bestRad = minR, bestEnergy = -1e9;
+
+        for (let k = 0; k < candidatesPerStep; k++) {
+            let cx, cy;
+            if (uncovSampleWeight > 0 && uncovPool.length > 0 && Math.random() < uncovSampleWeight) {
+                const p = uncovPool[(Math.random() * uncovPool.length) | 0];
+                cx = p % W;
+                cy = (p / W) | 0;
+                if (Math.random() < 0.5) {
+                    cx = Math.max(0, Math.min(W - 1, cx + ((Math.random() * 3 - 1) | 0)));
+                    cy = Math.max(0, Math.min(H - 1, cy + ((Math.random() * 3 - 1) | 0)));
+                }
+                if (hasAlpha && !solidMask[cy * W + cx]) { cx = p % W; cy = (p / W) | 0; }
+            } else if (progress > 0.08 && edgePixels.length > 0 && Math.random() < edgeWeight) {
+                const p = edgePixels[(Math.random() * edgePixels.length) | 0];
+                cx = p % W;
+                cy = (p / W) | 0;
+                if (Math.random() < 0.6) {
+                    cx = Math.max(0, Math.min(W - 1, cx + ((Math.random() * 5 - 2) | 0)));
+                    cy = Math.max(0, Math.min(H - 1, cy + ((Math.random() * 5 - 2) | 0)));
+                }
+                if (hasAlpha && !solidMask[cy * W + cx]) { cx = p % W; cy = (p / W) | 0; }
+            } else {
+                const p = solidPixels[(Math.random() * solidPixels.length) | 0];
+                cx = p % W;
+                cy = (p / W) | 0;
+            }
+
+            let effMaxR = getMaxAllowedRadius(cx, cy, maxR);
+            if (edgeMap[cy * W + cx] > 20) {
+                const edgeCap = Math.max(3, Math.floor(14 * (1 - progress * 0.5)));
+                effMaxR = Math.min(effMaxR, edgeCap);
+            }
+            const rad = Math.max(minR, Math.min(effMaxR, Math.floor(Math.pow(Math.random(), 2.0) * effMaxR) + 1));
+            const energy = evaluateCircle(cx, cy, rad, uncovErr);
+            if (energy > bestEnergy) {
+                bestEnergy = energy;
+                bestCx = cx;
+                bestCy = cy;
+                bestRad = rad;
+            }
+        }
+
+        for (let m = 0; m < mutationsPerStep; m++) {
+            const posDelta = Math.max(1, Math.floor(bestRad * 0.25));
+            const radDelta = Math.max(1, Math.floor(bestRad * 0.20));
+
+            const mcx = Math.max(0, Math.min(W - 1, bestCx + ((Math.random() * (posDelta * 2 + 1) - posDelta) | 0)));
+            const mcy = Math.max(0, Math.min(H - 1, bestCy + ((Math.random() * (posDelta * 2 + 1) - posDelta) | 0)));
+            if (hasAlpha && !solidMask[mcy * W + mcx]) continue;
+
+            let effMaxR = getMaxAllowedRadius(mcx, mcy, maxR);
+            if (edgeMap[mcy * W + mcx] > 20) {
+                const edgeCap = Math.max(3, Math.floor(14 * (1 - progress * 0.5)));
+                effMaxR = Math.min(effMaxR, edgeCap);
+            }
+            const mrad = Math.max(minR, Math.min(effMaxR, bestRad + ((Math.random() * (radDelta * 2 + 1) - radDelta) | 0)));
+            const energy = evaluateCircle(mcx, mcy, mrad, uncovErr);
+            if (energy > bestEnergy) {
+                bestEnergy = energy;
+                bestCx = mcx;
+                bestCy = mcy;
+                bestRad = mrad;
+            }
+        }
+
+        const col = stampCircle(bestCx, bestCy, bestRad, false);
+        if (col) {
+            targetList.push(makeElement(bestCx, bestCy, bestRad, col));
+        }
+    }
+
+    const elements = [];
+    let step = 0;
+
+    // Stage 1: Base coverage
+    const baseElements = [];
+    if (!hasAlpha && clampToRect) {
+        const gridX = 14, gridY = Math.max(6, Math.round(14 * (H / W)));
+        const stepX = W / gridX, stepY = H / gridY;
+        const baseRad = Math.ceil(Math.hypot(stepX, stepY) / 2) + 2;
+
+        for (let gy = 0; gy < gridY && step < targetBudget; gy++) {
+            const cy = Math.floor((gy + 0.5) * stepY);
+            for (let gx = 0; gx < gridX && step < targetBudget; gx++) {
+                const cx = Math.floor((gx + 0.5) * stepX);
+                const r = Math.min(baseRad, getMaxAllowedRadius(cx, cy, baseRad));
+                const col = stampCircle(cx, cy, r);
+                if (col) {
+                    const el = makeElement(cx, cy, r, col);
+                    baseElements.push(el);
+                    elements.push(el);
+                    step++;
+                }
+            }
+        }
+    } else if (hasAlpha && alphaDistMap) {
+        const gridX = 12, gridY = Math.max(6, Math.round(12 * (H / W)));
+        const stepX = W / gridX, stepY = H / gridY;
+        const baseRad = Math.ceil(Math.hypot(stepX, stepY) / 2) + 2;
+
+        for (let gy = 0; gy < gridY && step < targetBudget; gy++) {
+            const cy = Math.floor((gy + 0.5) * stepY);
+            for (let gx = 0; gx < gridX && step < targetBudget; gx++) {
+                const cx = Math.floor((gx + 0.5) * stepX);
+                if (solidMask[cy * W + cx] && alphaDistMap[cy * W + cx] >= 7) {
+                    const r = Math.min(baseRad, getMaxAllowedRadius(cx, cy, baseRad, 2.5));
+                    const col = stampCircle(cx, cy, r);
+                    if (col) {
+                        const el = makeElement(cx, cy, r, col);
+                        baseElements.push(el);
+                        elements.push(el);
+                        step++;
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: Detail refinement
+    const detailElements = [];
+    const startDetailStep = step;
+    const sealReserve = (hasAlpha && alphaDistMap) ? Math.min(Math.floor(targetBudget * 0.08), 280) : 0;
+    const geoLimit = Math.max(step, targetBudget - sealReserve);
+    const totalGeo = Math.max(1, geoLimit - startDetailStep);
+
+    while (step < geoLimit) {
+        const batchLimit = Math.min(step + yieldInterval, geoLimit);
+        for (; step < batchLimit; step++) {
+            const progress = Math.min(1, (step - startDetailStep) / totalGeo);
+            if (hasAlpha && progress >= 0.90 && (step % 40 === 0 || uncovPool.length === 0)) {
+                refreshUncovPool();
+            }
+            const startR = Math.max(16, Math.floor(W * 0.18));
+            const decay = Math.pow(1 - progress, 2.5);
+            const maxR = Math.max(2, Math.floor(startR * decay + 2));
+            const lateMop = hasAlpha && progress >= 0.90;
+            const uncovErr = lateMop ? 24000 : 12000;
+            const uncovSampleWeight = lateMop ? 0.22 : 0;
+            const edgeWeight = Math.min(0.85, baseEdgeWeight * (0.90 + progress * 0.25));
+
+            const prevLen = detailElements.length;
+            runTextColorStep(maxR, edgeWeight, progress, detailElements, uncovErr, uncovSampleWeight);
+            if (detailElements.length > prevLen) {
+                elements.push(detailElements[detailElements.length - 1]);
+            }
+        }
+
+        self.postMessage({
+            type: 'progress',
+            step: step,
+            total: targetBudget,
+            percent: Math.min(100, Math.round((step / targetBudget) * 100)),
+            elements: elements
+        });
+    }
+
+    // Stage 3: Alpha silhouette seal
+    if (hasAlpha && alphaDistMap) {
+        const sealElements = [];
+        const sealAt = (x, y, checkSealed = false, maxCandR = 10, sr = 7) => {
+            let bestCx = x, bestCy = y, bestR = Math.max(1.25, getMaxAllowedRadius(x, y, 4));
+            let bestScore = -1;
+            const ny0 = Math.max(0, y - sr), ny1 = Math.min(H - 1, y + sr);
+            const nx0 = Math.max(0, x - sr), nx1 = Math.min(W - 1, x + sr);
+            for (let ny = ny0; ny <= ny1; ny++) {
+                for (let nx = nx0; nx <= nx1; nx++) {
+                    if (!solidMask[ny * W + nx]) continue;
+                    const candR = Math.min(maxCandR, getMaxAllowedRadius(nx, ny, maxCandR));
+                    const rCore = getCoreRadius(candR);
+                    const rCore2 = rCore * rCore;
+                    const dist2 = (nx - x) * (nx - x) + (ny - y) * (ny - y);
+                    if (dist2 <= rCore2) {
+                        let uncov = 0;
+                        const ir = Math.ceil(rCore);
+                        const cy0 = Math.max(0, ny - ir), cy1 = Math.min(H - 1, ny + ir);
+                        const cx0 = Math.max(0, nx - ir), cx1 = Math.min(W - 1, nx + ir);
+                        for (let cyy = cy0; cyy <= cy1; cyy++) {
+                            const dy2 = (cyy - ny) * (cyy - ny), rOff = cyy * W;
+                            for (let cxx = cx0; cxx <= cx1; cxx++) {
+                                if ((cxx - nx) * (cxx - nx) + dy2 <= rCore2) {
+                                    const pi = rOff + cxx;
+                                    if (solidMask[pi] && (checkSealed ? !sealedMask[pi] : canvasBuffer[pi * 4 + 3] === 0)) uncov++;
+                                }
+                            }
+                        }
+                        const score = uncov * 100 + (rCore2 - dist2);
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestCx = nx;
+                            bestCy = ny;
+                            bestR = candR;
+                        }
+                    }
+                }
+            }
+
+            const col = stampCircle(bestCx, bestCy, bestR, true);
+            if (col) {
+                sealElements.push(makeElement(bestCx, bestCy, bestR, col));
+                step++;
+            }
+        };
+
+        for (let y = 0; y < H && step < targetBudget; y += 3) {
+            const row = y * W;
+            for (let x = 0; x < W && step < targetBudget; x += 3) {
+                const pIdx = row + x;
+                if (solidMask[pIdx] && canvasBuffer[pIdx * 4 + 3] === 0) {
+                    sealAt(x, y, false, 10, 7);
+                }
+            }
+        }
+        for (const yOff of [0, 1]) {
+            for (let y = yOff; y < H && step < targetBudget; y += 2) {
+                const row = y * W;
+                for (let x = 0; x < W && step < targetBudget; x++) {
+                    const pIdx = row + x;
+                    if (solidMask[pIdx] && canvasBuffer[pIdx * 4 + 3] === 0) {
+                        sealAt(x, y, false, 8, 6);
+                    }
+                }
+            }
+        }
+
+        const countUnsealedNeighbors = (x, y) => {
+            let c = 0;
+            if (x > 0 && solidMask[y * W + x - 1] && !sealedMask[y * W + x - 1]) c++;
+            if (x < W - 1 && solidMask[y * W + x + 1] && !sealedMask[y * W + x + 1]) c++;
+            if (y > 0 && solidMask[(y - 1) * W + x] && !sealedMask[(y - 1) * W + x]) c++;
+            if (y < H - 1 && solidMask[(y + 1) * W + x] && !sealedMask[(y + 1) * W + x]) c++;
+            return c;
+        };
+        for (const yOff of [0, 1]) {
+            for (let y = yOff; y < H && step < targetBudget; y += 2) {
+                const row = y * W;
+                for (let x = 0; x < W && step < targetBudget; x += 2) {
+                    const pIdx = row + x;
+                    if (solidMask[pIdx] && alphaDistMap[pIdx] > 2.5 && !sealedMask[pIdx] && countUnsealedNeighbors(x, y) >= 2) {
+                        sealAt(x, y, true, 16, 10);
+                    }
+                }
+            }
+        }
+
+        for (const xOff of [0, 1]) {
+            for (const yOff of [0, 1]) {
+                for (let y = yOff; y < H && step < targetBudget; y += 2) {
+                    const row = y * W;
+                    for (let x = xOff; x < W && step < targetBudget; x += 2) {
+                        const pIdx = row + x;
+                        if (solidMask[pIdx] && alphaDistMap[pIdx] <= 3.5 && !sealedMask[pIdx] && countUnsealedNeighbors(x, y) >= 1) {
+                            sealAt(x, y, true, 6, 6);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (const xOff of [0, 1]) {
+            for (const yOff of [0, 1]) {
+                for (let y = yOff; y < H && step < targetBudget; y += 2) {
+                    const row = y * W;
+                    for (let x = xOff; x < W && step < targetBudget; x += 2) {
+                        const pIdx = row + x;
+                        if (solidMask[pIdx] && alphaDistMap[pIdx] <= 3.5 && !sealedMask[pIdx]) {
+                            sealAt(x, y, true, 5, 5);
+                        }
+                    }
+                }
+            }
+        }
+
+        elements.length = 0;
+        for (let i = 0; i < baseElements.length; i++) elements.push(baseElements[i]);
+        for (let i = 0; i < sealElements.length; i++) elements.push(sealElements[i]);
+        for (let i = 0; i < detailElements.length; i++) elements.push(detailElements[i]);
+
+        const fineEdgeWeight = Math.min(0.85, 0.70 * edgeSensitivity);
+        while (step < targetBudget) {
+            const batchLimit = Math.min(step + yieldInterval, targetBudget);
+            for (; step < batchLimit; step++) {
+                runTextColorStep(4, fineEdgeWeight, step / targetBudget, elements, 12000, 0);
+            }
+            self.postMessage({
+                type: 'progress',
+                step: step,
+                total: targetBudget,
+                percent: Math.min(100, Math.round((step / targetBudget) * 100)),
+                elements: elements
+            });
+        }
+    }
+
+    const finalElements = elements.length > targetBudget ? elements.slice(0, targetBudget) : elements;
+    self.postMessage({
+        type: 'done',
+        elements: finalElements,
+        count: finalElements.length
+    });
 }

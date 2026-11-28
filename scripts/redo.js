@@ -127,6 +127,13 @@ function popRedo() {
             undoEvent = { type: 'delete_layer', data: data };
             break;
         }
+        case 'reorder': {
+            if (data && data.newOrder) {
+                if (typeof applyObjectsOrder === 'function') applyObjectsOrder(data.newOrder);
+                undoEvent = { type: 'reorder', data: data };
+            }
+            break;
+        }
         default:
             break;
     }

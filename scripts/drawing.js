@@ -215,6 +215,15 @@ function applyMassTransform() {
                 object.pos4 = massTransformPoint(object.pos4, mass.x, mass.y, mass.r, mass.sx, mass.sy);
 
                 break;
+
+            case "text":
+                object.pos = massTransformPoint(object.pos, mass.x, mass.y, mass.r, mass.sx, mass.sy);
+                if (mass.sx !== 1 || mass.sy !== 1) {
+                    const baseSize = (typeof object.size === 'number' && object.size > 0) ? object.size : 10;
+                    object.size = Math.max(0.0001, Math.round(baseSize * ((mass.sx + mass.sy) / 2) * 10000000) / 10000000);
+                }
+
+                break;
         }
     }
 
@@ -223,6 +232,7 @@ function applyMassTransform() {
     el("massR").value = "0";
     el("massSX").value = "1";
     el("massSY").value = "1";
+    if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
 }
 
 const objectsList = el("objectsList");
@@ -354,6 +364,7 @@ function showInfo(id) {
     }
 
     if (objects.has(selectedId)) objects.get(selectedId).selected = false;
+    if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
 
     hide(el("infoDeleteButton"));
 
@@ -374,7 +385,9 @@ function showInfo(id) {
 
     const propOrder = obj.type === 'line'
         ? ["name", "start", "end"]
-        : (obj.type === 'quad' ? ["name", "pos1", "pos2", "pos3", "pos4"] : Object.keys(obj));
+        : (obj.type === 'quad'
+            ? ["name", "pos1", "pos2", "pos3", "pos4"]
+            : (obj.type === 'text' ? ["name", "text", "size", "color", "pos"] : Object.keys(obj)));
 
     for (const property of propOrder) {
         if (!(property in obj)) continue;
@@ -385,6 +398,65 @@ function showInfo(id) {
                     obj.name = v;
                 });
                 refreshObjectsList();
+                break;
+
+            // text
+            case "text":
+                addInput(lang.textContentInfo || "Текст", obj.text, false, (v) => {
+                    obj.text = String(v).replace(/[\r\n]+/g, '');
+                });
+                break;
+
+            case "size":
+                addInput(lang.textSizeInfo || "Размер", obj.size, true, (v) => {
+                    const num = parseFloat(v);
+                    if (isNaN(num) || num <= 0) return;
+                    obj.size = num;
+                });
+                break;
+
+            case "color": {
+                const tr = document.createElement("tr");
+                const tdName = document.createElement("td");
+                const tdInput = document.createElement("td");
+                table.appendChild(tr);
+                tr.appendChild(tdName);
+                tr.appendChild(tdInput);
+                tdName.innerHTML = (lang.textColorInfo || "Цвет") + ":";
+
+                const c = obj.color || { r: 0, g: 0, b: 0, a: 255 };
+                const toHex = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+                const colorInput = document.createElement("input");
+                colorInput.type = "color";
+                colorInput.value = "#" + toHex(c.r) + toHex(c.g) + toHex(c.b);
+                colorInput.style.width = "44px";
+                colorInput.style.height = "26px";
+                colorInput.style.padding = "0";
+                colorInput.style.border = "1px solid var(--border-col)";
+                colorInput.style.borderRadius = "4px";
+                colorInput.style.background = "transparent";
+                colorInput.style.cursor = "pointer";
+                colorInput.oninput = () => {
+                    const hex = colorInput.value;
+                    if (!obj.color) obj.color = { r: 0, g: 0, b: 0, a: 255 };
+                    obj.color.r = parseInt(hex.substr(1, 2), 16);
+                    obj.color.g = parseInt(hex.substr(3, 2), 16);
+                    obj.color.b = parseInt(hex.substr(5, 2), 16);
+                };
+
+                tdInput.appendChild(colorInput);
+                break;
+            }
+
+            case "pos":
+                addInput(lang.textPosX || "Положение X", obj.pos.x, true, (v) => {
+                    if (isNaN(parseFloat(v))) return;
+                    obj.pos.x = parseFloat(v);
+                });
+                addInput(lang.textPosY || "Положение Y", obj.pos.y, true, (v) => {
+                    if (isNaN(parseFloat(v))) return;
+                    obj.pos.y = parseFloat(v);
+                });
                 break;
 
             // lines
@@ -471,15 +543,27 @@ function showInfo(id) {
     }
 }
 
+function formatWTTextBlkLine(obj) {
+    const escapedText = String(obj.text ?? "").replace(/[\r\n]+/g, "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const alignVal = Number.isFinite(obj.align) ? obj.align : 0;
+    const moveVal = obj.move ? "true" : "false";
+    const sizeVal = Number.isFinite(obj.size) ? obj.size : 10;
+    const c = obj.color || { r: 255, g: 255, b: 255, a: 255 };
+    const hlVal = obj.highlight ? "yes" : "no";
+    return `text {text:t="${escapedText}";align:i=${alignVal};pos:p2=${obj.pos.x},${obj.pos.y};move:b=${moveVal};size:r=${sizeVal};color:c=${c.r}, ${c.g}, ${c.b}, ${c.a};highlight:b=${hlVal};}`;
+}
+
 function exportToClipboard() {
     let string = "";
 
     let areLinesPresent = false;
     let areQuadsPresent = false;
+    let areTextsPresent = false;
 
     objects.forEach((obj, k, m) => {
         if (obj.type === "line") areLinesPresent = true;
-        else areQuadsPresent = true;
+        else if (obj.type === "quad") areQuadsPresent = true;
+        else if (obj.type === "text") areTextsPresent = true;
     });
 
     if (areLinesPresent) {
@@ -514,6 +598,15 @@ function exportToClipboard() {
             string += "bl:p2 = " + object.pos4.x + "," + object.pos4.y + ";";
 
             string += "}\r\n"; //move:b=false;
+        }
+        string += "\r\n}\r\n";
+    }
+
+    if (areTextsPresent) {
+        string += "drawTexts{\r\n";
+        for (const [id, object] of objects) {
+            if (object.type !== "text") continue;
+            string += "  " + formatWTTextBlkLine(object) + "\r\n";
         }
         string += "\r\n}\r\n";
     }
@@ -778,6 +871,10 @@ function snappingPos(mouse, maxPixelRadius = Infinity, ignoreId = null) {
                     comp({ x: (obj.pos4.x + obj.pos1.x) * 0.5, y: (obj.pos4.y + obj.pos1.y) * 0.5 }, { isEdge: true, p1: obj.pos4, p2: obj.pos1, quad: obj });
                     break;
                 }
+                break;
+            case "text":
+                comp(obj.pos);
+                break;
         }
     }
 
@@ -801,6 +898,8 @@ function pointToSegmentDistSqr(p, v, w) {
     return v2sqrmag(p, proj);
 }
 
+let lastMiddleClickWorld = null;
+
 function getObjectDistanceSqr(mouse, obj) {
     if (obj.type === "line") {
         return pointToSegmentDistSqr(mouse, obj.start, obj.end);
@@ -813,6 +912,11 @@ function getObjectDistanceSqr(mouse, obj) {
         const d3 = pointToSegmentDistSqr(mouse, obj.pos3, obj.pos4);
         const d4 = pointToSegmentDistSqr(mouse, obj.pos4, obj.pos1);
         return Math.min(d1, d2, d3, d4);
+    } else if (obj.type === "text") {
+        if (typeof getWTTextHitDistSqr === "function") {
+            return getWTTextHitDistSqr(mouse, obj);
+        }
+        return v2sqrmag(mouse, obj.pos);
     }
     return Infinity;
 }
@@ -845,6 +949,9 @@ function selectNearest(mouse) {
                 case "quad":
                     compOld(v2avg([obj.pos1, obj.pos2, obj.pos3, obj.pos4]), id);
                     break;
+                case "text":
+                    compOld(obj.pos, id);
+                    break;
             }
         }
 
@@ -860,31 +967,60 @@ function selectNearest(mouse) {
         showInfo(closestId);
 
     } else {
+        const curLayers = (typeof getLayers === 'function') ? getLayers() : null;
+        const layerRankMap = new Map();
+        if (curLayers && curLayers.length > 0) {
+            for (let i = 0; i < curLayers.length; i++) {
+                layerRankMap.set(curLayers[i].id, curLayers.length - i);
+            }
+        }
+
         let list = [];
+        let drawIdx = 0;
         for (const [id, obj] of objects) {
             const layerId = obj.layer || 1;
-            if (typeof isLayerVisible === 'function' && !isLayerVisible(layerId)) continue;
+            if (typeof isLayerVisible === 'function' && !isLayerVisible(layerId)) {
+                drawIdx++;
+                continue;
+            }
             const distSqr = getObjectDistanceSqr(mouse, obj);
-            list.push({ id: id, distSqr: distSqr });
+            const layerRank = layerRankMap.has(layerId) ? layerRankMap.get(layerId) : 0;
+            const typeRank = obj.type === 'quad' ? 2 : (obj.type === 'text' ? 1 : 0);
+            list.push({ id: id, type: obj.type, distSqr: distSqr, typeRank: typeRank, layerRank: layerRank, drawIdx: drawIdx });
+            drawIdx++;
         }
 
         if (list.length === 0) return;
 
-        list.sort((a, b) => a.distSqr - b.distSqr);
+        list.sort((a, b) => {
+            if (a.distSqr !== b.distSqr) return a.distSqr - b.distSqr;
+            if (b.typeRank !== a.typeRank) return b.typeRank - a.typeRank;
+            if (b.layerRank !== a.layerRank) return b.layerRank - a.layerRank;
+            return b.drawIdx - a.drawIdx;
+        });
 
-        const hitRadiusPixels = 20;
-        const hitRadiusSight = hitRadiusPixels / (screenZoom * getBaseScale());
+        const dpr = window.devicePixelRatio || 1;
+        const scalePx = screenZoom * getBaseScale();
+        const exactRadiusSight = (4 * dpr) / scalePx;
+        const exactThresholdSqr = exactRadiusSight * exactRadiusSight;
+        const hitRadiusSight = (20 * dpr) / scalePx;
         const thresholdSqr = hitRadiusSight * hitRadiusSight;
 
-        let overlappingItems = list.filter(item => item.distSqr <= thresholdSqr);
+        let overlappingItems = list[0].distSqr <= exactThresholdSqr
+            ? list.filter(item => item.distSqr <= (item.type === 'line' ? thresholdSqr : exactThresholdSqr))
+            : list.filter(item => item.distSqr <= thresholdSqr);
 
         if (overlappingItems.length === 0) {
             overlappingItems = [list[0]];
         }
 
+        const isSameClickSpot = lastMiddleClickWorld !== null &&
+            Math.hypot(mouse.x - lastMiddleClickWorld.x, mouse.y - lastMiddleClickWorld.y) * scalePx <= 12 * dpr;
+        lastMiddleClickWorld = { x: mouse.x, y: mouse.y };
+
         let targetId = overlappingItems[0].id;
 
-        if (selectedId !== null) {
+        if (isSameClickSpot && selectedId !== null) {
             const currentIndex = overlappingItems.findIndex(item => item.id === selectedId);
             if (currentIndex !== -1) {
                 const nextIndex = (currentIndex + 1) % overlappingItems.length;
@@ -1040,7 +1176,7 @@ function transformAllObjects(type, axis, useCenter = false) {
     if (type === 'transfer' || useCenter) {
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
         for (const [id, obj] of objects) {
-            const pts = obj.type === 'line' ? [obj.start, obj.end] : [obj.pos1, obj.pos2, obj.pos3, obj.pos4];
+            const pts = obj.type === 'line' ? [obj.start, obj.end] : (obj.type === 'text' ? [obj.pos] : [obj.pos1, obj.pos2, obj.pos3, obj.pos4]);
             for (let p of pts) {
                 if (p.x < minX) minX = p.x;
                 if (p.y < minY) minY = p.y;
@@ -1062,7 +1198,7 @@ function transformAllObjects(type, axis, useCenter = false) {
     }
 
     for (const [id, obj] of objects) {
-        const pts = obj.type === 'line' ? [obj.start, obj.end] : [obj.pos1, obj.pos2, obj.pos3, obj.pos4];
+        const pts = obj.type === 'line' ? [obj.start, obj.end] : (obj.type === 'text' ? [obj.pos] : [obj.pos1, obj.pos2, obj.pos3, obj.pos4]);
 
         for (let p of pts) {
             if (type === 'transfer') {
@@ -1089,6 +1225,7 @@ function transformAllObjects(type, axis, useCenter = false) {
     if (typeof transformState !== 'undefined' && transformState.active === false && typeof updateTransformBoxFromSelection === 'function') {
         updateTransformBoxFromSelection();
     }
+    if (typeof invalidateStaticSceneCache === 'function') invalidateStaticSceneCache();
 }
 
 let isOptimizingSight = false;
@@ -1289,6 +1426,7 @@ function optimizeSight() {
 
     for (const [id, obj] of objects) {
         if (!obj) continue;
+        if (obj.type !== 'line' && obj.type !== 'quad') continue;
         const layerId = obj.layer || 1;
         if (isLockedFn(layerId)) continue;
 

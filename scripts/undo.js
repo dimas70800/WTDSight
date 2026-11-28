@@ -19,6 +19,10 @@ function applyObjectCoordinates(obj, coords) {
         obj.pos3.y = coords.pos3.y;
         obj.pos4.x = coords.pos4.x;
         obj.pos4.y = coords.pos4.y;
+    } else if (obj.type === "text") {
+        obj.pos.x = coords.pos.x;
+        obj.pos.y = coords.pos.y;
+        if (coords.size !== undefined) obj.size = coords.size;
     }
 }
 
@@ -37,6 +41,12 @@ function cloneObjectCoordinates(coords) {
             pos2: { x: coords.pos2.x, y: coords.pos2.y },
             pos3: { x: coords.pos3.x, y: coords.pos3.y },
             pos4: { x: coords.pos4.x, y: coords.pos4.y }
+        };
+    } else if (coords.type === "text" || coords.pos) {
+        return {
+            type: "text",
+            pos: { x: coords.pos.x, y: coords.pos.y },
+            size: coords.size
         };
     }
     return coords;
@@ -62,6 +72,8 @@ function getObjectVertexCoord(obj, index) {
             case 6: return obj.pos4.x;
             case 7: return obj.pos4.y;
         }
+    } else if (obj.type === 'text') {
+        return index === 0 ? obj.pos.x : (index === 1 ? obj.pos.y : 0);
     }
     return 0;
 }
@@ -86,6 +98,29 @@ function setObjectVertexCoord(obj, index, value) {
             case 6: obj.pos4.x = value; break;
             case 7: obj.pos4.y = value; break;
         }
+    } else if (obj.type === 'text') {
+        if (index === 0) obj.pos.x = value;
+        else if (index === 1) obj.pos.y = value;
+    }
+}
+
+function applyObjectsOrder(orderIds) {
+    if (!Array.isArray(orderIds) || orderIds.length === 0) return;
+    const nextEntries = [];
+    const seen = new Set();
+    for (let i = 0; i < orderIds.length; i++) {
+        const id = orderIds[i];
+        if (objects.has(id) && !seen.has(id)) {
+            nextEntries.push([id, objects.get(id)]);
+            seen.add(id);
+        }
+    }
+    for (const [id, obj] of objects) {
+        if (!seen.has(id)) nextEntries.push([id, obj]);
+    }
+    objects.clear();
+    for (let i = 0; i < nextEntries.length; i++) {
+        objects.set(nextEntries[i][0], nextEntries[i][1]);
     }
 }
 
@@ -236,6 +271,13 @@ function popEvent() {
             if (typeof saveLayersToStorage === 'function') saveLayersToStorage();
 
             redoEvent = { type: 'delete_layer', data: data };
+            break;
+        }
+        case 'reorder': {
+            if (data && data.prevOrder) {
+                applyObjectsOrder(data.prevOrder);
+                redoEvent = { type: 'reorder', data: data };
+            }
             break;
         }
         default:

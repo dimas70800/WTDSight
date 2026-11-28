@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 800 800"><desc>by dimas7080</desc>
+  <defs>
+    <clipPath id="clipR">
+      <circle cx="400" cy="299.6" r="232"/>
+    </clipPath>
+    <clipPath id="clipG">
+      <circle cx="284" cy="500.4" r="232"/>
+    </clipPath>
+  </defs>
+  <circle cx="400" cy="299.6" r="232" fill="#b82222"/>
+  <circle cx="284" cy="500.4" r="232" fill="#3b8e2e"/>
+  <circle cx="516" cy="500.4" r="232" fill="#1862b8"/>
+  <circle cx="284" cy="500.4" r="232" fill="#c4b024" clip-path="url(#clipR)"/>
+  <circle cx="516" cy="500.4" r="232" fill="#b84a8c" clip-path="url(#clipR)"/>
+  <circle cx="516" cy="500.4" r="232" fill="#479ec2" clip-path="url(#clipG)"/>
+  <g clip-path="url(#clipR)">
+    <circle cx="516" cy="500.4" r="232" fill="#d6d6d6" clip-path="url(#clipG)"/>
+  </g>
+</svg>

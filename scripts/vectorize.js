@@ -38,6 +38,13 @@
         let vectorizeQuads = [];
         let vectorizePreviewQuads = [];
         let isQuadsPreviewActive = false;
+
+        let vectorizeTextColorPoints = [];
+        let vectorizeTextColorFull = [];
+        let vectorizePreviewTextColor = [];
+        let vectorizePreviewTextColorBounds = null;
+        let isTextColorPreviewActive = false;
+        let textColorWorker = null;
         
         let currentQuadsOutWidth = 0, currentQuadsOutHeight = 0;
 
@@ -255,11 +262,84 @@
             window.vectorizeTempQuads = vectorizePreviewQuads;
         }
 
+        function showVectorizeTextColorPreview() {
+            if (!isTextColorPreviewActive) return;
+            window.vectorizeTempTextColor = vectorizePreviewTextColor;
+            window.vectorizeTempTextColorBounds = vectorizePreviewTextColorBounds;
+        }
+
+        function terminateTextColorWorker() {
+            if (textColorWorker) {
+                textColorWorker.terminate();
+                textColorWorker = null;
+            }
+            isVectorizing = false;
+        }
+
         function hideVectorizePreview() {
+            terminateTextColorWorker();
             isVectorizePreviewActive = false;
             isQuadsPreviewActive = false;
+            isTextColorPreviewActive = false;
             window.vectorizeTempLines = null;
             window.vectorizeTempQuads = null;
+            window.vectorizeTempTextColor = null;
+            window.vectorizeTempTextColorBounds = null;
+        }
+
+        function convertTextColorToWorldCoordinates(points) {
+            if (!points.length) return { items: [], bounds: null };
+
+            const ref = referenceArray[currentReference];
+            if (!ref || !ref.obj) return { items: [], bounds: null };
+
+            const refX = ref.x;
+            const refY = ref.y;
+            const refSize = ref.size;
+            const refRotation = ref.rotation * Math.PI / 180;
+            const refAspectRatio = ref.obj.width / ref.obj.height;
+
+            const refWidth = refSize * refAspectRatio;
+            const refHeight = refSize;
+            const cos = Math.cos(refRotation);
+            const sin = Math.sin(refRotation);
+
+            const items = [];
+            for (const d of points) {
+                const rawLX = (d.nx - 0.5) * refWidth;
+                const rawLY = (d.ny - 0.5) * refHeight;
+                const radWt = d.nr * refWidth;
+
+                let lx = rawLX;
+                let ly = rawLY;
+                if (refRotation !== 0) {
+                    lx = rawLX * cos - rawLY * sin;
+                    ly = rawLX * sin + rawLY * cos;
+                }
+
+                const wtSize = (radWt / 0.004423) * 0.70;
+                items.push({
+                    pos: { x: refX + lx, y: refY + ly },
+                    size: wtSize,
+                    radWt: radWt,
+                    color: { r: d.r, g: d.g, b: d.b, a: 255 }
+                });
+            }
+
+            const toWorldCorner = (lx, ly) => refRotation !== 0
+                ? { x: refX + lx * cos - ly * sin, y: refY + lx * sin + ly * cos }
+                : { x: refX + lx, y: refY + ly };
+
+            const halfW = refWidth / 2;
+            const halfH = refHeight / 2;
+            const bounds = [
+                toWorldCorner(-halfW, -halfH),
+                toWorldCorner(halfW, -halfH),
+                toWorldCorner(halfW, halfH),
+                toWorldCorner(-halfW, halfH)
+            ];
+
+            return { items, bounds };
         }
 
         function scheduleVectorizeUpdate() {
@@ -447,7 +527,135 @@
             });
         }
 
+        function updateVectorizePreviewTextColor() {
+            const img = getCurrentReferenceImage();
+            if (!img) return;
+
+            terminateTextColorWorker();
+            isVectorizing = true;
+            isTextColorPreviewActive = false;
+            window.vectorizeTempTextColor = null;
+            window.vectorizeTempTextColorBounds = null;
+
+            const statusDiv = document.getElementById('vectorizeStatus');
+            const countEl = document.getElementById('vectorizeLineCount');
+            if (countEl) countEl.innerText = '0';
+            if (statusDiv) {
+                statusDiv.style.color = '#aaa';
+                statusDiv.innerHTML = (lang.vectorizeStatusProcessing || '⏳ Обработка') + ' 0%...';
+            }
+
+            const srcW = img.naturalWidth || img.width || 512;
+            const srcH = img.naturalHeight || img.height || 512;
+            const aspect = srcH / srcW;
+            let workW = 480;
+            let workH = Math.max(1, Math.round(workW * aspect));
+            if (workH > 640) {
+                workH = 640;
+                workW = Math.max(1, Math.round(workH / aspect));
+            }
+
+            const sampleCanvas = document.createElement('canvas');
+            sampleCanvas.width = workW;
+            sampleCanvas.height = workH;
+            const sampleCtx = sampleCanvas.getContext('2d');
+            sampleCtx.imageSmoothingEnabled = true;
+            sampleCtx.imageSmoothingQuality = 'high';
+            sampleCtx.drawImage(img, 0, 0, workW, workH);
+            const sampleImgData = sampleCtx.getImageData(0, 0, workW, workH);
+
+            const budget = parseInt(document.getElementById('vectorizeTextColorTarget').value, 10) || 4000;
+            const detailInput = document.getElementById('vectorizeTextColorDetail');
+            const edgeSensitivity = Math.max(0.1, Math.min(2.5, parseFloat(detailInput ? detailInput.value : 1.0) || 1.0));
+
+            const worker = new Worker('scripts/vectorize-worker.js');
+            textColorWorker = worker;
+
+            worker.onmessage = function (e) {
+                if (textColorWorker !== worker) return;
+                const result = e.data;
+                if (!result) return;
+
+                if (result.type === 'error') {
+                    console.error('Worker error:', result.error);
+                    if (statusDiv) statusDiv.innerHTML = lang.vectorizeStatusError || '❌ Ошибка обработки';
+                    terminateTextColorWorker();
+                    return;
+                }
+
+                if (result.type === 'progress') {
+                    vectorizeTextColorFull = result.elements || [];
+                    vectorizeTextColorPoints = vectorizeTextColorFull;
+                    if (countEl) countEl.innerText = vectorizeTextColorPoints.length;
+                    if (vectorizeTextColorPoints.length > 0) {
+                        const conv = convertTextColorToWorldCoordinates(vectorizeTextColorPoints);
+                        vectorizePreviewTextColor = conv.items;
+                        vectorizePreviewTextColorBounds = conv.bounds;
+                        isTextColorPreviewActive = true;
+                        showVectorizeTextColorPreview();
+                    }
+                    if (statusDiv) {
+                        statusDiv.innerHTML = (lang.vectorizeStatusProcessing || '⏳ Обработка') + ` ${result.percent}%...`;
+                    }
+                    return;
+                }
+
+                if (result.type === 'done') {
+                    vectorizeTextColorFull = result.elements || [];
+                    vectorizeTextColorPoints = vectorizeTextColorFull;
+                    if (countEl) countEl.innerText = vectorizeTextColorPoints.length;
+
+                    if (vectorizeTextColorPoints.length === 0) {
+                        isTextColorPreviewActive = false;
+                        window.vectorizeTempTextColor = null;
+                        window.vectorizeTempTextColorBounds = null;
+                        if (statusDiv) statusDiv.innerHTML = lang.vectorizeStatusNoContours || '⚠️ Не найдено контуров';
+                    } else {
+                        const conv = convertTextColorToWorldCoordinates(vectorizeTextColorPoints);
+                        vectorizePreviewTextColor = conv.items;
+                        vectorizePreviewTextColorBounds = conv.bounds;
+                        isTextColorPreviewActive = true;
+                        showVectorizeTextColorPreview();
+
+                        const doneMsg = (lang.vectorizeStatusDone || '✅ Готово') + ` ${vectorizeTextColorPoints.length} ${lang.vectorizeTextColorText || 'точек'}`;
+                        if (statusDiv) statusDiv.innerHTML = doneMsg;
+                        setTimeout(() => {
+                            if (statusDiv && statusDiv.innerHTML === doneMsg) statusDiv.innerHTML = '';
+                        }, 2500);
+                    }
+                    terminateTextColorWorker();
+                }
+            };
+
+            worker.onerror = function (e) {
+                if (textColorWorker !== worker) return;
+                console.error('Worker error:', e);
+                if (statusDiv) statusDiv.innerHTML = lang.vectorizeStatusError || '❌ Ошибка обработки';
+                terminateTextColorWorker();
+            };
+
+            worker.postMessage({
+                type: 'process_text_color',
+                imageData: {
+                    data: sampleImgData.data,
+                    width: workW,
+                    height: workH
+                },
+                params: {
+                    budget: budget,
+                    edgeSensitivity: edgeSensitivity,
+                    clampToRect: true
+                }
+            }, [sampleImgData.data.buffer]);
+        }
+
         function processVectorize() {
+            if (vectorizeMode === 'textColor') {
+                if (loadImageFromReference()) {
+                    updateVectorizePreviewTextColor();
+                }
+                return;
+            }
             if (loadImageFromReference()) {
                 scheduleVectorizeUpdate();
             }
@@ -709,6 +917,27 @@
         }
 
         function resetSettings() {
+            if (vectorizeMode === 'textColor') {
+                terminateTextColorWorker();
+                const tcTarget = document.getElementById('vectorizeTextColorTarget');
+                const tcTargetVal = document.getElementById('vectorizeTextColorTargetVal');
+                const tcDetail = document.getElementById('vectorizeTextColorDetail');
+                const tcDetailNum = document.getElementById('vectorizeTextColorDetailNumber');
+                if (tcTarget) tcTarget.value = "4000";
+                if (tcTargetVal) tcTargetVal.innerText = "4000";
+                if (tcDetail) tcDetail.value = "1.0";
+                if (tcDetailNum) tcDetailNum.value = "1.0";
+                vectorizeTextColorPoints = [];
+                vectorizeTextColorFull = [];
+                vectorizePreviewTextColor = [];
+                vectorizePreviewTextColorBounds = null;
+                hideVectorizePreview();
+                const countEl = document.getElementById('vectorizeLineCount');
+                if (countEl) countEl.innerText = '0';
+                const statusDiv = document.getElementById('vectorizeStatus');
+                if (statusDiv) statusDiv.innerHTML = '';
+                return;
+            }
             if (vectorizeMode === 'quads') {
                 document.getElementById('vectorizeQuadsTarget').value = "8000";
                 document.getElementById('vectorizeQuadsTargetVal').innerText = "8000";
@@ -739,11 +968,70 @@
         }
 
         function applyVectorizeToCanvas() {
-            if (vectorizeMode === 'quads') {
+            if (vectorizeMode === 'textColor') {
+                applyVectorizeTextColorToCanvas();
+            } else if (vectorizeMode === 'quads') {
                 applyVectorizeQuadsToCanvas();
             } else {
                 applyVectorizeLinesToCanvas();
             }
+        }
+
+        function applyVectorizeTextColorToCanvas() {
+            if (typeof isLayerLocked === 'function' && isLayerLocked(getActiveLayerId())) {
+                if (typeof notifyLayerLocked === 'function') notifyLayerLocked();
+                return;
+            }
+            if (!vectorizeTextColorPoints.length) {
+                alert(lang.vectorizeApplyNoTextColor || "Нет точек для применения! Сначала обработайте изображение.");
+                return;
+            }
+
+            const worldDots = convertTextColorToWorldCoordinates(vectorizeTextColorPoints).items;
+            const addedItems = [];
+            const curLayer = (typeof getActiveLayerId === 'function') ? getActiveLayerId() : 1;
+            const textPrefix = (typeof lang !== 'undefined' && lang.textObj) ? lang.textObj : "Текст";
+            const wtScale = (typeof WT_TEXT_SIZE_SCALE === 'number') ? WT_TEXT_SIZE_SCALE : 0.018;
+            const wtBaseline = (typeof WT_TEXT_BASELINE_OFFSET === 'number') ? WT_TEXT_BASELINE_OFFSET : 0.43;
+            const wtXOffEm = (typeof WT_TEXT_X_OFFSET_EM === 'number') ? WT_TEXT_X_OFFSET_EM : 0.018;
+            const wtCircleScale = (typeof WT_SYMBOL_CIRCLE_SCALE === 'number') ? WT_SYMBOL_CIRCLE_SCALE : 0.96;
+            const wtCircleXOffEm = (typeof WT_SYMBOL_CIRCLE_X_OFFSET_EM === 'number') ? WT_SYMBOL_CIRCLE_X_OFFSET_EM : (0.5 * (1 - wtCircleScale));
+            const wtCircleYOffEm = (typeof WT_SYMBOL_CIRCLE_Y_OFFSET_EM === 'number') ? WT_SYMBOL_CIRCLE_Y_OFFSET_EM : -(0.3555 - wtCircleScale * 0.3166);
+            const wtDotRadiusEm = (754.0 / 2048) * wtCircleScale;
+            const wtDotCenterEm = 648.5 / 2048;
+            const wtDotTotalEm = 2043.0 / 2048;
+            const renderedXShiftEm = wtXOffEm + wtCircleXOffEm - 0.5 * (1 - wtCircleScale) * wtDotTotalEm;
+            const renderedYShiftEm = wtBaseline + wtCircleYOffEm - wtCircleScale * wtDotCenterEm;
+            let idCounter = 0;
+
+            for (const d of worldDots) {
+                while (objects.has(idCounter.toString())) idCounter++;
+                const objIdStr = (idCounter++).toString();
+                const wtSize = d.radWt / (wtScale * wtDotRadiusEm);
+                const fontSizeSight = wtSize * wtScale;
+                const posX = d.pos.x - renderedXShiftEm * fontSizeSight;
+                const posY = d.pos.y - renderedYShiftEm * fontSizeSight;
+                const object = {
+                    name: textPrefix + " " + objIdStr,
+                    type: "text",
+                    text: "┒",
+                    pos: { x: rnd(posX), y: rnd(posY) },
+                    size: rnd(wtSize),
+                    align: 0,
+                    move: false,
+                    color: { r: d.color.r, g: d.color.g, b: d.color.b, a: 255 },
+                    highlight: false,
+                    selected: false,
+                    layer: curLayer
+                };
+                objects.set(objIdStr, object);
+                addedItems.push({ id: objIdStr, object: object });
+            }
+
+            pushEvent("add_multiple", addedItems);
+
+            refreshObjectsList(true);
+            hideVectorizePreview();
         }
 
         function applyVectorizeLinesToCanvas() {
@@ -903,18 +1191,79 @@
                     if (tool === 'vectorize') scheduleVectorizeUpdate();
                 });
             }
+
+            const tcTarget = document.getElementById('vectorizeTextColorTarget');
+            const tcTargetVal = document.getElementById('vectorizeTextColorTargetVal');
+            const tcMaxSpan = document.getElementById('vectorizeTextColorMaxCount');
+            const tcDetail = document.getElementById('vectorizeTextColorDetail');
+            const tcDetailNum = document.getElementById('vectorizeTextColorDetailNumber');
+
+            if (tcMaxSpan && tcTarget) tcMaxSpan.innerText = tcTarget.max;
+
+            if (tcTarget) {
+                tcTarget.addEventListener('input', () => {
+                    const val = parseInt(tcTarget.value, 10);
+                    if (tcTargetVal) tcTargetVal.innerText = val;
+                    if (!isVectorizing && vectorizeTextColorFull.length > 0 && val <= vectorizeTextColorFull.length) {
+                        vectorizeTextColorPoints = vectorizeTextColorFull.slice(0, val);
+                        const countEl = document.getElementById('vectorizeLineCount');
+                        if (countEl) countEl.innerText = vectorizeTextColorPoints.length;
+                        const conv = convertTextColorToWorldCoordinates(vectorizeTextColorPoints);
+                        vectorizePreviewTextColor = conv.items;
+                        vectorizePreviewTextColorBounds = conv.bounds;
+                        isTextColorPreviewActive = true;
+                        showVectorizeTextColorPreview();
+                    }
+                });
+            }
+
+            function syncTextColorDetail(rawVal, fromNumberInput) {
+                const val = parseFloat(rawVal);
+                if (isNaN(val)) return;
+                const clamped = Math.max(0.1, Math.min(2.5, Math.round(val * 100) / 100));
+                if (tcDetail) tcDetail.value = clamped;
+                if (!fromNumberInput && tcDetailNum) tcDetailNum.value = clamped;
+            }
+
+            if (tcDetail) {
+                tcDetail.addEventListener('input', () => {
+                    syncTextColorDetail(tcDetail.value, false);
+                });
+            }
+
+            if (tcDetailNum) {
+                tcDetailNum.addEventListener('input', () => {
+                    const val = parseFloat(tcDetailNum.value);
+                    if (!isNaN(val)) {
+                        syncTextColorDetail(val, true);
+                    }
+                });
+                tcDetailNum.addEventListener('change', () => {
+                    let val = parseFloat(tcDetailNum.value);
+                    if (isNaN(val)) val = 1.0;
+                    const clamped = Math.max(0.1, Math.min(2.5, Math.round(val * 100) / 100));
+                    tcDetailNum.value = clamped;
+                    if (tcDetail) tcDetail.value = clamped;
+                });
+            }
         }
 
         function setVectorizeMode(mode) {
-            if (mode !== 'lines' && mode !== 'quads') return;
+            if (mode !== 'lines' && mode !== 'quads' && mode !== 'textColor') return;
             if (vectorizeMode === mode) return;
 
             vectorizeMode = mode;
 
             const linesBtn = document.getElementById('vectorizeModeLinesBtn');
             const quadsBtn = document.getElementById('vectorizeModeQuadsBtn');
+            const tcBtn = document.getElementById('vectorizeModeTextColorBtn');
             const linesSettings = document.getElementById('vectorizeLinesSettings');
             const quadsSettings = document.getElementById('vectorizeQuadsSettings');
+            const tcSettings = document.getElementById('vectorizeTextColorSettings');
+            const autoBtn = document.getElementById('vectorizeAutoBtn');
+            const createdLabel = document.getElementById('vectorizeLinesCreatedLabel');
+            const countEl = document.getElementById('vectorizeLineCount');
+            const statusDiv = document.getElementById('vectorizeStatus');
 
             function applyBtnStyle(btn, active) {
                 if (!btn) return;
@@ -929,24 +1278,35 @@
 
             applyBtnStyle(linesBtn, mode === 'lines');
             applyBtnStyle(quadsBtn, mode === 'quads');
+            applyBtnStyle(tcBtn, mode === 'textColor');
 
             if (linesSettings) linesSettings.style.display = (mode === 'lines') ? 'flex' : 'none';
             if (quadsSettings) quadsSettings.style.display = (mode === 'quads') ? 'flex' : 'none';
+            if (tcSettings) tcSettings.style.display = (mode === 'textColor') ? 'flex' : 'none';
+            if (autoBtn) autoBtn.style.display = (mode === 'textColor') ? 'none' : '';
+            if (createdLabel) {
+                createdLabel.innerHTML = (mode === 'textColor')
+                    ? (lang.vectorizeTextColorCreatedLabel || 'Точек создано')
+                    : (lang.vectorizeLinesCreatedLabel || 'Линий создано');
+            }
 
             hideVectorizePreview();
+            if (countEl) countEl.innerText = '0';
+            if (statusDiv) statusDiv.innerHTML = '';
 
-            if (currentSourceImageData) {
+            if (currentSourceImageData && mode !== 'textColor') {
                 scheduleVectorizeUpdate();
             }
         }
         window.setVectorizeMode = setVectorizeMode;
+        window.getVectorizeMode = () => vectorizeMode;
 
         let panelVisible = false;
         function toggleVectorizePanel(forceShow) {
             if (forceShow === true) {
                 panelVisible = true;
                 vectorizePanel.style.display = 'flex';
-                if (loadImageFromReference()) {
+                if (loadImageFromReference() && vectorizeMode !== 'textColor') {
                     scheduleVectorizeUpdate();
                 }
             } else if (forceShow === false) {
@@ -957,7 +1317,7 @@
                 panelVisible = !panelVisible;
                 vectorizePanel.style.display = panelVisible ? 'flex' : 'none';
                 if (panelVisible) {
-                    if (loadImageFromReference()) {
+                    if (loadImageFromReference() && vectorizeMode !== 'textColor') {
                         scheduleVectorizeUpdate();
                     }
                 } else {
@@ -982,6 +1342,8 @@
 
         window.vectorizeTempLines = null;
         window.vectorizeTempQuads = null;
+        window.vectorizeTempTextColor = null;
+        window.vectorizeTempTextColorBounds = null;
 
         window.hideVectorizePreview = hideVectorizePreview;
     }

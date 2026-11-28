@@ -205,6 +205,7 @@ function addDrawingObjectsToBlk(blk) {
 
     let linesStr = '';
     let quadsStr = '';
+    let textsStr = '';
 
     objects.forEach((obj) => {
         if (!obj) return;
@@ -214,6 +215,8 @@ function addDrawingObjectsToBlk(blk) {
             linesStr += `  line {line:p4=${obj.start.x},${obj.start.y},${obj.end.x},${obj.end.y}; move:b=false;}\n`;
         } else if (obj.type === "quad") {
             quadsStr += `  quad {tl:p2=${obj.pos1.x},${obj.pos1.y}; tr:p2=${obj.pos2.x},${obj.pos2.y}; br:p2=${obj.pos3.x},${obj.pos3.y}; bl:p2=${obj.pos4.x},${obj.pos4.y};}\n`;
+        } else if (obj.type === "text" && typeof formatWTTextBlkLine === 'function') {
+            textsStr += `  ${formatWTTextBlkLine(obj)}\n`;
         }
     });
 
@@ -222,7 +225,11 @@ function addDrawingObjectsToBlk(blk) {
     }
 
     if (quadsStr) {
-        blk += `drawQuads{\n${quadsStr}}\n`;
+        blk += `drawQuads{\n${quadsStr}}\n\n`;
+    }
+
+    if (textsStr) {
+        blk += `drawTexts{\n${textsStr}}\n`;
     }
 
     blk += '\n//Made in WTDSight by dimas7080';
