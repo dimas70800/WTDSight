@@ -134,6 +134,9 @@ let wtAtlasNeedsReset = false;
 
 let cachedOrderedSig = "";
 let cachedOrderedObjects = null;
+let cachedHasLines = false;
+let cachedHasText = false;
+let cachedHasQuads = false;
 
 const wtFontStrCache = new Map();
 const wtSpacingStrCache = new Map();
@@ -453,7 +456,7 @@ function getWTTextHitDistSqr(mouse, obj) {
 }
 
 function getWTTextPaddedBox(metrics) {
-    const pad = Math.max(0.015, metrics.fontSizeSight * 0.14);
+    const pad = metrics.fontSizeSight * 0.14;
     return {
         minX: metrics.minX - pad,
         minY: metrics.minY - pad,
@@ -567,11 +570,12 @@ function updateTransformBoxFromSelection() {
             if (p.y > maxY) maxY = p.y;
         }
     }
-    const w = Math.max(maxX - minX, 0.01);
-    const h = Math.max(maxY - minY, 0.01);
+    const minDim = isSelectionTextOnly() ? 1e-5 : 0.01;
+    const w = Math.max(maxX - minX, minDim);
+    const h = Math.max(maxY - minY, minDim);
 
     transformState.box = {
-        cx: minX + w / 2, cy: minY + h / 2,
+        cx: (minX + maxX) / 2, cy: (minY + maxY) / 2,
         w: w, h: h, angle: 0
     };
     transformState.selectedIdsHash = Array.from(selectedObjectsSet).sort().join(',');
@@ -579,8 +583,8 @@ function updateTransformBoxFromSelection() {
 
 function getWTBoxFromTextObj(obj) {
     const tb = getWTTextPaddedBox(getTextBoundingBox(obj));
-    const w = Math.max(tb.maxX - tb.minX, 0.01);
-    const h = Math.max(tb.maxY - tb.minY, 0.01);
+    const w = Math.max(tb.maxX - tb.minX, 1e-6);
+    const h = Math.max(tb.maxY - tb.minY, 1e-6);
     return { cx: tb.minX + w / 2, cy: tb.minY + h / 2, w: w, h: h, angle: 0 };
 }
 
@@ -745,7 +749,11 @@ function render() {
         ctx.translate(-canvas.width / 2, -canvas.height / 2);
     }
 
-    for (let i = 0; i < (typeof referenceArray !== 'undefined' ? referenceArray.length : 0); i++) drawReference(i);
+    const refEditActive = (typeof isRefEditActive === 'function' && isRefEditActive());
+    for (let i = 0; i < (typeof referenceArray !== 'undefined' ? referenceArray.length : 0); i++) {
+        if (refEditActive && i === currentReference) continue;
+        drawReference(i);
+    }
     if (drawGridEnabled) {
         drawGrid();
     }
@@ -754,7 +762,13 @@ function render() {
     }
     drawStuff();
     drawArrows();
-    drawGhost();
+    if (refEditActive) {
+        drawVectorizePreview();
+        drawReference(currentReference);
+        if (typeof drawRefEditOverlay === 'function') drawRefEditOverlay();
+    } else {
+        drawGhost();
+    }
 
     ctx.restore();
     requestAnimationFrame(render);
@@ -950,7 +964,7 @@ function drawStuff() {
 
     const isActivelyZooming = performance.now() < zoomIdleUntil;
 
-    function renderObjectList(targetCtx, items, transformationFunc, isMassGhost, filterFn, defaultOpacity = 1, useAtlasForText = false, viewBounds = null) {
+    function renderObjectList(targetCtx, items, transformationFunc, isMassGhost, filterFn, defaultOpacity = 1, useAtlasForText = false, viewBounds = null, passMask = 7) {
         const rOriginX = viewBounds ? viewBounds.pxOriginX : pxOriginX;
         const rOriginY = viewBounds ? viewBounds.pxOriginY : pxOriginY;
         const rMinX = viewBounds ? viewBounds.minX : viewMinX;
@@ -1003,6 +1017,7 @@ function drawStuff() {
         const isDirect = transformationFunc === noTransform;
 
         for (let pass = 0; pass < 3; pass++) {
+            if (!(passMask & (1 << pass))) continue;
             const passType = pass === 0 ? "line" : (pass === 1 ? "text" : "quad");
             if (pass !== 1) endTextBatch();
             for (let idx = 0; idx < items.length; idx++) {
@@ -1250,7 +1265,7 @@ function drawStuff() {
 
                 if (isSel && !hidePerTextBox) {
                     endTextBatch();
-                    const pad = Math.max(0.015, fontSizeSight * 0.14);
+                    const pad = fontSizeSight * 0.14;
                     drawWTTextDashedBox(targetCtx, {
                         minX: minX + padCull - pad,
                         minY: minY + padCull - pad,
@@ -1305,158 +1320,181 @@ function drawStuff() {
         const padX = globalVisualRotation === 0 ? Math.min(480, Math.round(canvas.width * 0.35)) : 0;
         const padY = globalVisualRotation === 0 ? Math.min(320, Math.round(canvas.height * 0.35)) : 0;
         const baseKey = `${canvas.width}x${canvas.height}|${globalVisualRotation}|${outlineCheckBoxVal ? 1 : 0}|${staticSceneVersion}|${layersSig}`;
-        const allowStaticDuringZoomOut = isActivelyZooming && !dragging && globalVisualRotation === 0 && staticSceneCanvas && staticCacheBaseKey === baseKey && staticCacheScale > scale;
+        const ordSig = `${staticSceneVersion}|${layersSig}`;
 
-        let staticHit = false;
-        let blitX = 0, blitY = 0, blitW = 0, blitH = 0;
+        let orderedObjects;
+        if (cachedOrderedObjects && cachedOrderedSig === ordSig) {
+            orderedObjects = cachedOrderedObjects;
+        } else {
+            orderedObjects = [];
+            if (curLayers && curLayers.length > 1) {
+                const layerMap = new Map();
+                for (let i = 0; i < curLayers.length; i++) {
+                    const l = curLayers[i];
+                    if (l.visible) layerMap.set(l.id, []);
+                }
+                const fallbackObjs = [];
+                for (const object of objects.values()) {
+                    const lId = object.layer || 1;
+                    const bucket = layerMap.get(lId);
+                    if (bucket) {
+                        bucket.push(object);
+                    } else if (typeof isLayerVisible !== 'function' || isLayerVisible(lId)) {
+                        fallbackObjs.push(object);
+                    }
+                }
+                for (let i = 0; i < fallbackObjs.length; i++) orderedObjects.push(fallbackObjs[i]);
+                for (let i = curLayers.length - 1; i >= 0; i--) {
+                    const bucket = layerMap.get(curLayers[i].id);
+                    if (bucket) {
+                        for (let j = 0; j < bucket.length; j++) orderedObjects.push(bucket[j]);
+                    }
+                }
+            } else {
+                const singleLayerId = (curLayers && curLayers[0]) ? curLayers[0].id : 1;
+                const singleVis = typeof isLayerVisible !== 'function' || isLayerVisible(singleLayerId);
+                if (singleVis) {
+                    for (const object of objects.values()) {
+                        const lid = object.layer || 1;
+                        if (lid === singleLayerId || typeof isLayerVisible !== 'function' || isLayerVisible(lid)) {
+                            orderedObjects.push(object);
+                        }
+                    }
+                }
+            }
+            let hLines = false, hText = false, hQuads = false;
+            for (let i = 0; i < orderedObjects.length; i++) {
+                const t = orderedObjects[i] && orderedObjects[i].type;
+                if (t === "line") hLines = true;
+                else if (t === "text") hText = true;
+                else if (t === "quad") hQuads = true;
+                if (hLines && hText && hQuads) break;
+            }
+            cachedHasLines = hLines;
+            cachedHasText = hText;
+            cachedHasQuads = hQuads;
+            cachedOrderedSig = ordSig;
+            cachedOrderedObjects = orderedObjects;
+        }
 
-        if (!isSelecting && !isDraggingSelected && !transformState.active && staticSceneCanvas && staticCacheBaseKey === baseKey) {
-            if (scale === staticCacheScale && (!isActivelyZooming || dragging)) {
-                if (globalVisualRotation === 0) {
-                    const shiftX = (staticCacheScreenPos.x - screenPos.x) * scale;
-                    const shiftY = (staticCacheScreenPos.y - screenPos.y) * scale;
-                    if (Math.abs(shiftX) <= staticCachePadX + 0.5 && Math.abs(shiftY) <= staticCachePadY + 0.5) {
+        if (!cachedHasText) {
+            renderObjectList(ctx, orderedObjects, noTransform, false, null, layerOpacity, false, null, 5);
+        } else {
+            if (cachedHasLines) {
+                renderObjectList(ctx, orderedObjects, noTransform, false, null, layerOpacity, false, null, 1);
+            }
+
+            const allowStaticDuringZoomOut = isActivelyZooming && !dragging && globalVisualRotation === 0 && staticSceneCanvas && staticCacheBaseKey === baseKey && staticCacheScale > scale;
+            let staticHit = false;
+            let blitX = 0, blitY = 0, blitW = 0, blitH = 0;
+
+            if (!isSelecting && !isDraggingSelected && !transformState.active && staticSceneCanvas && staticCacheBaseKey === baseKey) {
+                if (scale === staticCacheScale && (!isActivelyZooming || dragging)) {
+                    if (globalVisualRotation === 0) {
+                        const shiftX = (staticCacheScreenPos.x - screenPos.x) * scale;
+                        const shiftY = (staticCacheScreenPos.y - screenPos.y) * scale;
+                        if (Math.abs(shiftX) <= staticCachePadX + 0.5 && Math.abs(shiftY) <= staticCachePadY + 0.5) {
+                            staticHit = true;
+                            blitX = shiftX - staticCachePadX;
+                            blitY = shiftY - staticCachePadY;
+                            blitW = staticSceneCanvas.width;
+                            blitH = staticSceneCanvas.height;
+                        }
+                    } else if (screenPos.x === staticCacheScreenPos.x && screenPos.y === staticCacheScreenPos.y) {
                         staticHit = true;
-                        blitX = shiftX - staticCachePadX;
-                        blitY = shiftY - staticCachePadY;
+                        blitX = 0; blitY = 0;
                         blitW = staticSceneCanvas.width;
                         blitH = staticSceneCanvas.height;
                     }
-                } else if (screenPos.x === staticCacheScreenPos.x && screenPos.y === staticCacheScreenPos.y) {
-                    staticHit = true;
-                    blitX = 0; blitY = 0;
-                    blitW = staticSceneCanvas.width;
-                    blitH = staticSceneCanvas.height;
-                }
-            } else if (allowStaticDuringZoomOut) {
-                const drawRatio = scale / staticCacheScale;
-                if (drawRatio >= 0.45 && drawRatio < 1.0) {
-                    const dx = halfW + (staticCacheScreenPos.x - screenPos.x) * scale - (halfW + staticCachePadX) * drawRatio;
-                    const dy = halfH + (staticCacheScreenPos.y - screenPos.y) * scale - (halfH + staticCachePadY) * drawRatio;
-                    const dw = staticSceneCanvas.width * drawRatio;
-                    const dh = staticSceneCanvas.height * drawRatio;
-                    if (dx <= 0.5 && dy <= 0.5 && (dx + dw) >= canvas.width - 0.5 && (dy + dh) >= canvas.height - 0.5) {
-                        staticHit = true;
-                        blitX = dx; blitY = dy; blitW = dw; blitH = dh;
-                    }
-                }
-            }
-        }
-
-        if (staticHit) {
-            ctx.save();
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.imageSmoothingEnabled = true;
-            ctx.drawImage(staticSceneCanvas, blitX, blitY, blitW, blitH);
-            ctx.restore();
-
-            if (selectedId !== null || selectedObjectsSet.size > 0) {
-                const selItems = [];
-                if (selectedObjectsSet.size > 0) {
-                    for (const id of selectedObjectsSet) {
-                        const o = objects.get(id);
-                        if (o && (typeof isLayerVisible !== 'function' || isLayerVisible(o.layer || 1))) selItems.push(o);
-                    }
-                } else if (selectedId !== null) {
-                    const o = objects.get(selectedId);
-                    if (o && (typeof isLayerVisible !== 'function' || isLayerVisible(o.layer || 1))) selItems.push(o);
-                }
-                if (selItems.length > 0) {
-                    renderObjectList(ctx, selItems, noTransform, false, null, layerOpacity, false);
-                }
-            }
-        } else {
-            const ordSig = `${staticSceneVersion}|${layersSig}`;
-            let orderedObjects;
-            if (cachedOrderedObjects && cachedOrderedSig === ordSig) {
-                orderedObjects = cachedOrderedObjects;
-            } else {
-                orderedObjects = [];
-                if (curLayers && curLayers.length > 1) {
-                    const layerMap = new Map();
-                    for (let i = 0; i < curLayers.length; i++) {
-                        const l = curLayers[i];
-                        if (l.visible) layerMap.set(l.id, []);
-                    }
-                    const fallbackObjs = [];
-                    for (const object of objects.values()) {
-                        const lId = object.layer || 1;
-                        const bucket = layerMap.get(lId);
-                        if (bucket) {
-                            bucket.push(object);
-                        } else if (typeof isLayerVisible !== 'function' || isLayerVisible(lId)) {
-                            fallbackObjs.push(object);
-                        }
-                    }
-                    for (let i = 0; i < fallbackObjs.length; i++) orderedObjects.push(fallbackObjs[i]);
-                    for (let i = curLayers.length - 1; i >= 0; i--) {
-                        const bucket = layerMap.get(curLayers[i].id);
-                        if (bucket) {
-                            for (let j = 0; j < bucket.length; j++) orderedObjects.push(bucket[j]);
-                        }
-                    }
-                } else {
-                    const singleLayerId = (curLayers && curLayers[0]) ? curLayers[0].id : 1;
-                    const singleVis = typeof isLayerVisible !== 'function' || isLayerVisible(singleLayerId);
-                    if (singleVis) {
-                        for (const object of objects.values()) {
-                            const lid = object.layer || 1;
-                            if (lid === singleLayerId || typeof isLayerVisible !== 'function' || isLayerVisible(lid)) {
-                                orderedObjects.push(object);
-                            }
+                } else if (allowStaticDuringZoomOut) {
+                    const drawRatio = scale / staticCacheScale;
+                    if (drawRatio >= 0.45 && drawRatio < 1.0) {
+                        const dx = halfW + (staticCacheScreenPos.x - screenPos.x) * scale - (halfW + staticCachePadX) * drawRatio;
+                        const dy = halfH + (staticCacheScreenPos.y - screenPos.y) * scale - (halfH + staticCachePadY) * drawRatio;
+                        const dw = staticSceneCanvas.width * drawRatio;
+                        const dh = staticSceneCanvas.height * drawRatio;
+                        if (dx <= 0.5 && dy <= 0.5 && (dx + dw) >= canvas.width - 0.5 && (dy + dh) >= canvas.height - 0.5) {
+                            staticHit = true;
+                            blitX = dx; blitY = dy; blitW = dw; blitH = dh;
                         }
                     }
                 }
-                cachedOrderedSig = ordSig;
-                cachedOrderedObjects = orderedObjects;
             }
 
-            const rebuildStaticForPan = dragging && globalVisualRotation === 0 && orderedObjects.length > 120;
-            const canBuildStaticCache = (!dragging && !isSelecting && !isActivelyZooming && !isDraggingSelected && !transformState.active) || rebuildStaticForPan;
-            const useAtlasForText = (isActivelyZooming || isSelecting || isDraggingSelected || transformState.active) && !outlineCheckBoxVal && orderedObjects.length > 120;
-
-            if (canBuildStaticCache) {
-                const cacheW = canvas.width + padX * 2;
-                const cacheH = canvas.height + padY * 2;
-                if (!staticSceneCanvas) {
-                    staticSceneCanvas = document.createElement('canvas');
-                    staticSceneCtx = staticSceneCanvas.getContext('2d');
-                }
-                if (staticSceneCanvas.width !== cacheW) staticSceneCanvas.width = cacheW;
-                if (staticSceneCanvas.height !== cacheH) staticSceneCanvas.height = cacheH;
-                staticSceneCtx.setTransform(1, 0, 0, 1, 0, 0);
-                staticSceneCtx.clearRect(0, 0, cacheW, cacheH);
-                if (globalVisualRotation !== 0) {
-                    staticSceneCtx.translate(halfW, halfH);
-                    staticSceneCtx.rotate(globalVisualRotation * Math.PI / 180);
-                    staticSceneCtx.translate(-halfW, -halfH);
-                }
-                const cacheBounds = padX > 0 || padY > 0 ? {
-                    pxOriginX: (halfW + padX) - screenPos.x * scale,
-                    pxOriginY: (halfH + padY) - screenPos.y * scale,
-                    minX: screenPos.x - (halfW + padX) * invScale,
-                    maxX: screenPos.x + (halfW + padX) * invScale,
-                    minY: screenPos.y - (halfH + padY) * invScale,
-                    maxY: screenPos.y + (halfH + padY) * invScale
-                } : null;
-
-                renderObjectList(staticSceneCtx, orderedObjects, noTransform, false, (o) => !o.selected, layerOpacity, false, cacheBounds);
-                staticCacheBaseKey = baseKey;
-                staticCacheScale = scale;
-                staticCacheScreenPos = { x: screenPos.x, y: screenPos.y };
-                staticCachePadX = padX;
-                staticCachePadY = padY;
-
+            if (staticHit) {
                 ctx.save();
                 ctx.setTransform(1, 0, 0, 1, 0, 0);
-                ctx.drawImage(staticSceneCanvas, -padX, -padY);
+                ctx.imageSmoothingEnabled = true;
+                ctx.drawImage(staticSceneCanvas, blitX, blitY, blitW, blitH);
                 ctx.restore();
 
                 if (selectedId !== null || selectedObjectsSet.size > 0) {
-                    renderObjectList(ctx, orderedObjects, noTransform, false, (o) => !!o.selected, layerOpacity, false);
+                    const selItems = [];
+                    if (selectedObjectsSet.size > 0) {
+                        for (const id of selectedObjectsSet) {
+                            const o = objects.get(id);
+                            if (o && o.type === "text" && (typeof isLayerVisible !== 'function' || isLayerVisible(o.layer || 1))) selItems.push(o);
+                        }
+                    } else if (selectedId !== null) {
+                        const o = objects.get(selectedId);
+                        if (o && o.type === "text" && (typeof isLayerVisible !== 'function' || isLayerVisible(o.layer || 1))) selItems.push(o);
+                    }
+                    if (selItems.length > 0) {
+                        renderObjectList(ctx, selItems, noTransform, false, null, layerOpacity, false, null, 2);
+                    }
                 }
             } else {
-                renderObjectList(ctx, orderedObjects, noTransform, false, null, layerOpacity, useAtlasForText);
+                const rebuildStaticForPan = dragging && globalVisualRotation === 0 && orderedObjects.length > 120;
+                const canBuildStaticCache = (!dragging && !isSelecting && !isActivelyZooming && !isDraggingSelected && !transformState.active) || rebuildStaticForPan;
+                const useAtlasForText = (isActivelyZooming || isSelecting || isDraggingSelected || transformState.active) && !outlineCheckBoxVal && orderedObjects.length > 120;
+
+                if (canBuildStaticCache) {
+                    const cacheW = canvas.width + padX * 2;
+                    const cacheH = canvas.height + padY * 2;
+                    if (!staticSceneCanvas) {
+                        staticSceneCanvas = document.createElement('canvas');
+                        staticSceneCtx = staticSceneCanvas.getContext('2d');
+                    }
+                    if (staticSceneCanvas.width !== cacheW) staticSceneCanvas.width = cacheW;
+                    if (staticSceneCanvas.height !== cacheH) staticSceneCanvas.height = cacheH;
+                    staticSceneCtx.setTransform(1, 0, 0, 1, 0, 0);
+                    staticSceneCtx.clearRect(0, 0, cacheW, cacheH);
+                    if (globalVisualRotation !== 0) {
+                        staticSceneCtx.translate(halfW, halfH);
+                        staticSceneCtx.rotate(globalVisualRotation * Math.PI / 180);
+                        staticSceneCtx.translate(-halfW, -halfH);
+                    }
+                    const cacheBounds = padX > 0 || padY > 0 ? {
+                        pxOriginX: (halfW + padX) - screenPos.x * scale,
+                        pxOriginY: (halfH + padY) - screenPos.y * scale,
+                        minX: screenPos.x - (halfW + padX) * invScale,
+                        maxX: screenPos.x + (halfW + padX) * invScale,
+                        minY: screenPos.y - (halfH + padY) * invScale,
+                        maxY: screenPos.y + (halfH + padY) * invScale
+                    } : null;
+
+                    renderObjectList(staticSceneCtx, orderedObjects, noTransform, false, (o) => !o.selected, layerOpacity, false, cacheBounds, 2);
+                    staticCacheBaseKey = baseKey;
+                    staticCacheScale = scale;
+                    staticCacheScreenPos = { x: screenPos.x, y: screenPos.y };
+                    staticCachePadX = padX;
+                    staticCachePadY = padY;
+
+                    ctx.save();
+                    ctx.setTransform(1, 0, 0, 1, 0, 0);
+                    ctx.drawImage(staticSceneCanvas, -padX, -padY);
+                    ctx.restore();
+
+                    if (selectedId !== null || selectedObjectsSet.size > 0) {
+                        renderObjectList(ctx, orderedObjects, noTransform, false, (o) => !!o.selected, layerOpacity, false, null, 2);
+                    }
+                } else {
+                    renderObjectList(ctx, orderedObjects, noTransform, false, null, layerOpacity, useAtlasForText, null, 2);
+                }
+            }
+
+            if (cachedHasQuads) {
+                renderObjectList(ctx, orderedObjects, noTransform, false, null, layerOpacity, false, null, 4);
             }
         }
     }
@@ -1490,7 +1528,7 @@ function getMousePos(offsetX, offsetY) {
     return { x: rawX, y: rawY };
 }
 
-function drawGhost() {
+function drawVectorizePreview() {
     if (window.vectorizeTempLines && window.vectorizeTempLines.length > 0) {
         ctx.save();
         ctx.globalAlpha = 0.7;
@@ -1566,6 +1604,10 @@ function drawGhost() {
         ctx.setLineDash([]);
         ctx.restore();
     }
+}
+
+function drawGhost() {
+    drawVectorizePreview();
     if (typeof mousePos === "undefined") return;
 
     let mousePosCanvas;
@@ -1610,6 +1652,11 @@ function drawGhost() {
         for (let i = 1; i < coords.length; i++) ctx.lineTo(coords[i].x, coords[i].y);
         ctx.closePath();
         ctx.fill();
+    }
+
+    if (typeof isRefEditActive === 'function' && isRefEditActive()) {
+        if (typeof drawRefEditOverlay === 'function') drawRefEditOverlay();
+        return;
     }
 
     switch (tool) {
@@ -2381,13 +2428,21 @@ function drawReference(index) {
     ctx.translate(centerCanvas.x, centerCanvas.y);
     ctx.rotate(ref.rotation * Math.PI / 180);
 
-    ctx.globalAlpha = ref.opacity;
+    ctx.globalAlpha = (typeof isRefEditActive === 'function' && isRefEditActive() && index === currentReference)
+        ? 1
+        : ref.opacity;
 
     try {
         const pixelWidth = (halfWidth * 2) * screenZoom * getBaseScale();
         const pixelHeight = (halfHeight * 2) * screenZoom * getBaseScale();
 
         ctx.drawImage(ref.obj, -pixelWidth / 2, -pixelHeight / 2, pixelWidth, pixelHeight);
+        if (typeof isRefEditRestorePreview === 'function' && isRefEditRestorePreview(index) && typeof getRefRestoreGhostCanvas === 'function') {
+            const ghostCanvas = getRefRestoreGhostCanvas(ref);
+            if (ghostCanvas) {
+                ctx.drawImage(ghostCanvas, -pixelWidth / 2, -pixelHeight / 2, pixelWidth, pixelHeight);
+            }
+        }
     }
     catch (e) {
         ref.obj = null;
@@ -2640,8 +2695,169 @@ function isQuadIntersectingPolygon(quad, polygon) {
     return false;
 }
 
+let _wtTextHitCanvas = null;
+
+function _isPointInScaledPolygons(x, y, polygons, coordScale) {
+    let inside = false;
+    for (let p = 0; p < polygons.length; p++) {
+        const path = polygons[p];
+        if (!path || path.length < 3) continue;
+        for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
+            const xi = (path[i].x !== undefined ? path[i].x : path[i].X) / coordScale;
+            const yi = (path[i].y !== undefined ? path[i].y : path[i].Y) / coordScale;
+            const xj = (path[j].x !== undefined ? path[j].x : path[j].X) / coordScale;
+            const yj = (path[j].y !== undefined ? path[j].y : path[j].Y) / coordScale;
+            if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) {
+                inside = !inside;
+            }
+        }
+    }
+    return inside;
+}
+
+function isPolygonsTouchingText(obj, polygons, sightMinX, sightMinY, sightMaxX, sightMaxY, coordScale = 1, fillRule = 'nonzero', isAxisRect = false) {
+    if (!obj || obj.type !== 'text' || !polygons || polygons.length === 0) return false;
+
+    const tb = getTextBoundingBox(obj);
+    const fontSizeSight = tb.fontSizeSight || ((typeof obj.size === 'number' && obj.size > 0 ? obj.size : 10) * WT_TEXT_SIZE_SCALE);
+
+    if (obj.text === '\u2577' || obj.text === '\u2512') {
+        const fs = fontSizeSight;
+        const alignVal = obj.align || 0;
+        const xAnchor = obj.pos.x + WT_TEXT_X_OFFSET_EM * fs;
+        const wSight = measureWTLineEm(obj.text).totalEmWidth * fs;
+        const x0 = alignVal === 1 ? xAnchor : (alignVal === -1 ? xAnchor - wSight : xAnchor - wSight * 0.5);
+        const baselineY = obj.pos.y + WT_TEXT_BASELINE_OFFSET * fs;
+        const cx = x0 + 0.49885 * fs;
+        const cy = baselineY - 0.35550 * fs;
+        const r = WT_SYMBOL_CIRCLE_RADIUS_EM * fs;
+        if (cx + r < sightMinX || cx - r > sightMaxX || cy + r < sightMinY || cy - r > sightMaxY) return false;
+        if (_isPointInScaledPolygons(cx, cy, polygons, coordScale)) return true;
+        const rSq = r * r;
+        for (let p = 0; p < polygons.length; p++) {
+            const path = polygons[p];
+            if (!path || path.length < 3) continue;
+            for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
+                const ax = (path[j].x !== undefined ? path[j].x : path[j].X) / coordScale;
+                const ay = (path[j].y !== undefined ? path[j].y : path[j].Y) / coordScale;
+                const bx = (path[i].x !== undefined ? path[i].x : path[i].X) / coordScale;
+                const by = (path[i].y !== undefined ? path[i].y : path[i].Y) / coordScale;
+                const dx = bx - ax, dy = by - ay;
+                const lenSq = dx * dx + dy * dy;
+                let t = lenSq > 0 ? ((cx - ax) * dx + (cy - ay) * dy) / lenSq : 0;
+                if (t < 0) t = 0; else if (t > 1) t = 1;
+                const px = ax + t * dx - cx, py = ay + t * dy - cy;
+                if (px * px + py * py <= rSq) return true;
+            }
+        }
+        return false;
+    }
+
+    if (obj.text === '\u252A' && polygons.length === 1) {
+        const fs = fontSizeSight;
+        const alignVal = obj.align || 0;
+        const xAnchor = obj.pos.x + WT_TEXT_X_OFFSET_EM * fs;
+        const wSight = measureWTLineEm(obj.text).totalEmWidth * fs;
+        const x0 = alignVal === 1 ? xAnchor : (alignVal === -1 ? xAnchor - wSight : xAnchor - wSight * 0.5);
+        const baselineY = obj.pos.y + WT_TEXT_BASELINE_OFFSET * fs;
+        const bMinX = x0 + 0.09033 * fs, bMaxX = bMinX + 0.72363 * fs;
+        const bMinY = baselineY - 0.48242 * fs, bMaxY = bMinY + 0.23291 * fs;
+        if (bMaxX < sightMinX || bMinX > sightMaxX || bMaxY < sightMinY || bMinY > sightMaxY) return false;
+        if (isAxisRect) return true;
+        const ptsSight = coordScale === 1 && polygons[0][0].x !== undefined
+            ? polygons[0]
+            : polygons[0].map(pt => ({
+                x: (pt.x !== undefined ? pt.x : pt.X) / coordScale,
+                y: (pt.y !== undefined ? pt.y : pt.Y) / coordScale
+            }));
+        return isQuadIntersectingPolygon({
+            pos1: { x: bMinX, y: bMinY },
+            pos2: { x: bMaxX, y: bMinY },
+            pos3: { x: bMaxX, y: bMaxY },
+            pos4: { x: bMinX, y: bMaxY }
+        }, ptsSight);
+    }
+
+    const pad = fontSizeSight * 0.45;
+    const ix0 = Math.max(tb.minX - pad, sightMinX);
+    const iy0 = Math.max(tb.minY - pad, sightMinY);
+    const ix1 = Math.min(tb.maxX + pad, sightMaxX);
+    const iy1 = Math.min(tb.maxY + pad, sightMaxY);
+    if (ix1 <= ix0 || iy1 <= iy0) return false;
+
+    if (isAxisRect && sightMinX <= tb.minX && sightMaxX >= tb.maxX && sightMinY <= tb.minY && sightMaxY >= tb.maxY) {
+        if (String(obj.text || '').trim().length > 0) return true;
+    }
+
+    const spanW = ix1 - ix0;
+    const spanH = iy1 - iy0;
+    const maxDim = 224;
+    const desiredScale = maxDim / Math.max(spanW, spanH, 1e-6);
+    const bw = Math.max(4, Math.min(maxDim, Math.ceil(spanW * desiredScale)));
+    const bh = Math.max(4, Math.min(maxDim, Math.ceil(spanH * desiredScale)));
+
+    if (!_wtTextHitCanvas) _wtTextHitCanvas = document.createElement('canvas');
+    if (_wtTextHitCanvas.width !== bw) _wtTextHitCanvas.width = bw;
+    if (_wtTextHitCanvas.height !== bh) _wtTextHitCanvas.height = bh;
+    const hitCtx = _wtTextHitCanvas.getContext('2d', { willReadFrequently: true });
+    if (!hitCtx) return false;
+
+    hitCtx.globalCompositeOperation = 'source-over';
+    hitCtx.clearRect(0, 0, bw, bh);
+    hitCtx.fillStyle = '#ffffff';
+    hitCtx.beginPath();
+    for (let p = 0; p < polygons.length; p++) {
+        const path = polygons[p];
+        if (!path || path.length < 3) continue;
+        const x0 = (path[0].x !== undefined ? path[0].x : path[0].X) / coordScale;
+        const y0 = (path[0].y !== undefined ? path[0].y : path[0].Y) / coordScale;
+        hitCtx.moveTo((x0 - ix0) * desiredScale, (y0 - iy0) * desiredScale);
+        for (let k = 1; k < path.length; k++) {
+            const xk = (path[k].x !== undefined ? path[k].x : path[k].X) / coordScale;
+            const yk = (path[k].y !== undefined ? path[k].y : path[k].Y) / coordScale;
+            hitCtx.lineTo((xk - ix0) * desiredScale, (yk - iy0) * desiredScale);
+        }
+        hitCtx.closePath();
+    }
+    hitCtx.fill(fillRule);
+
+    const renderScale = Math.min(desiredScale, 400 / Math.max(1e-6, fontSizeSight));
+    const ctxZoom = desiredScale / renderScale;
+
+    hitCtx.save();
+    hitCtx.globalCompositeOperation = 'source-in';
+    hitCtx.translate(-ix0 * desiredScale, -iy0 * desiredScale);
+    hitCtx.scale(ctxZoom, ctxZoom);
+    drawWTTextOnContext(
+        hitCtx,
+        obj.text,
+        obj.size,
+        obj.align || 0,
+        { x: obj.pos.x * renderScale, y: obj.pos.y * renderScale },
+        renderScale,
+        '#ffffff'
+    );
+    hitCtx.restore();
+
+    const hitData = hitCtx.getImageData(0, 0, bw, bh).data;
+    for (let i = 3; i < hitData.length; i += 4) {
+        if (hitData[i] > 16) return true;
+    }
+    return false;
+}
+
 function updateSelectionFromLasso() {
     if (lassoPoints.length < 3) return;
+
+    let lassoMinX = Infinity, lassoMinY = Infinity, lassoMaxX = -Infinity, lassoMaxY = -Infinity;
+    for (let i = 0; i < lassoPoints.length; i++) {
+        const pt = lassoPoints[i];
+        if (pt.x < lassoMinX) lassoMinX = pt.x;
+        if (pt.y < lassoMinY) lassoMinY = pt.y;
+        if (pt.x > lassoMaxX) lassoMaxX = pt.x;
+        if (pt.y > lassoMaxY) lassoMaxY = pt.y;
+    }
+    const lassoPolys = [lassoPoints];
 
     selectedObjectsSet.clear();
 
@@ -2662,15 +2878,8 @@ function updateSelectionFromLasso() {
             intersects = isLineIntersectingPolygon(obj.start, obj.end, lassoPoints);
         } else if (obj.type === "quad" && (selectionFilterMode === 'all' || selectionFilterMode === 'quads')) {
             intersects = isQuadIntersectingPolygon(obj, lassoPoints);
-        } else if (obj.type === "text" && selectionFilterMode === 'all') {
-            const tb = getTextBoundingBox(obj);
-            const boxQuad = {
-                pos1: { x: tb.minX, y: tb.minY },
-                pos2: { x: tb.maxX, y: tb.minY },
-                pos3: { x: tb.maxX, y: tb.maxY },
-                pos4: { x: tb.minX, y: tb.maxY }
-            };
-            intersects = isQuadIntersectingPolygon(boxQuad, lassoPoints);
+        } else if (obj.type === "text" && (selectionFilterMode === 'all' || selectionFilterMode === 'text')) {
+            intersects = isPolygonsTouchingText(obj, lassoPolys, lassoMinX, lassoMinY, lassoMaxX, lassoMaxY, 1, 'evenodd', false);
         }
 
         if (intersects) {
@@ -2691,6 +2900,12 @@ function updateSelectionFromRect() {
     const maxX = Math.max(selectionRect.startX, selectionRect.endX);
     const minY = Math.min(selectionRect.startY, selectionRect.endY);
     const maxY = Math.max(selectionRect.startY, selectionRect.endY);
+    const rectPolys = [[
+        { x: minX, y: minY },
+        { x: maxX, y: minY },
+        { x: maxX, y: maxY },
+        { x: minX, y: maxY }
+    ]];
 
     selectedObjectsSet.clear();
 
@@ -2711,9 +2926,8 @@ function updateSelectionFromRect() {
             intersects = isLineIntersectsRect(obj.start, obj.end, minX, minY, maxX, maxY);
         } else if (obj.type === "quad" && (selectionFilterMode === 'all' || selectionFilterMode === 'quads')) {
             intersects = isQuadIntersectsRect(obj, minX, minY, maxX, maxY);
-        } else if (obj.type === "text" && selectionFilterMode === 'all') {
-            const tb = getTextBoundingBox(obj);
-            intersects = !(tb.maxX < minX || tb.minX > maxX || tb.maxY < minY || tb.minY > maxY);
+        } else if (obj.type === "text" && (selectionFilterMode === 'all' || selectionFilterMode === 'text')) {
+            intersects = isPolygonsTouchingText(obj, rectPolys, minX, minY, maxX, maxY, 1, 'nonzero', true);
         }
 
         if (intersects) {
@@ -2737,8 +2951,12 @@ function setSelectionMode(mode) {
     const btnAll = document.getElementById('selModeAll');
     const btnLines = document.getElementById('selModeLines');
     const btnQuads = document.getElementById('selModeQuads');
+    const btnText = document.getElementById('selModeText');
 
-    [btnAll, btnLines, btnQuads].forEach(btn => {
+    const buttons = [btnAll, btnLines, btnQuads].filter(Boolean);
+    if (btnText) buttons.push(btnText);
+
+    buttons.forEach(btn => {
         btn.style.background = 'transparent';
         btn.style.color = 'inherit';
         btn.style.border = '1px solid var(--border-col)';
@@ -2759,6 +2977,7 @@ function setSelectionMode(mode) {
     if (mode === 'all') activeBtn = btnAll;
     else if (mode === 'lines') activeBtn = btnLines;
     else if (mode === 'quads') activeBtn = btnQuads;
+    else if (mode === 'text') activeBtn = btnText;
 
     if (activeBtn) {
         activeBtn.style.background = 'var(--input-bg)';
@@ -2924,11 +3143,14 @@ function deleteSelectedObjects() {
                 continue;
             }
             deletedObjects.push({ id: id, object: obj });
-            objects.delete(id);
         }
     }
 
     if (deletedObjects.length > 0) {
+        if (typeof captureDeleteAnchors === 'function') captureDeleteAnchors(deletedObjects, objects);
+        for (let i = 0; i < deletedObjects.length; i++) {
+            objects.delete(deletedObjects[i].id);
+        }
         pushEvent("delete_multiple", deletedObjects);
     }
     if (hadLocked && typeof notifyLayerLocked === 'function') {
@@ -2958,7 +3180,9 @@ function deleteCurrentSelection() {
                 if (typeof notifyLayerLocked === 'function') notifyLayerLocked();
                 return;
             }
-            pushEvent("delete", { id: selectedId, object: obj });
+            const delItem = { id: selectedId, object: obj };
+            if (typeof captureDeleteAnchors === 'function') captureDeleteAnchors([delItem], objects);
+            pushEvent("delete", delItem);
             deleteObject(selectedId);
             refreshObjectsList();
         }
@@ -3191,6 +3415,7 @@ canvas.onpointerdown = (e) => {
             }
 
             if (drawing && typeof clearDrawing === 'function') clearDrawing();
+            if (typeof cancelRefEditStroke === 'function') cancelRefEditStroke();
             if (typeof isHatchDragging !== 'undefined') isHatchDragging = false;
             if (typeof isFillDragging !== 'undefined') isFillDragging = false;
             if (typeof hatchVertexDragIndex !== 'undefined') hatchVertexDragIndex = -1;
@@ -3237,6 +3462,12 @@ canvas.onpointerdown = (e) => {
     }
 
     if (e.button === 0) {
+        if (typeof isRefEditActive === 'function' && isRefEditActive()) {
+            clearTimeout(longPressTimeout);
+            const clickPos = v2canvas2v2disposSight(getMousePos(e.offsetX, e.offsetY));
+            if (typeof onRefEditPointerDown === 'function') onRefEditPointerDown(clickPos, e.pointerId);
+            return;
+        }
         if (typeof currentActiveTabId !== 'undefined' && currentActiveTabId === 'reference' && typeof isRefFreeMove !== 'undefined' && isRefFreeMove) {
             const clickCanvas = getMousePos(e.offsetX, e.offsetY);
             let clickPos = v2canvas2v2disposSight(clickCanvas);
@@ -3769,6 +4000,17 @@ canvas.onpointermove = (e) => {
     mousePos = v2canvas2v2disposSight(currentMousePosCanvas);
     mousePosWindow = currentMousePosCanvas;
 
+    if (typeof isRefEditActive === 'function' && isRefEditActive()) {
+        if (!dragging && typeof isRefEditStrokeActive === 'function' && isRefEditStrokeActive()) {
+            if (e.pointerType !== 'touch' && (e.buttons & 1) === 0) {
+                if (typeof onRefEditPointerUp === 'function') onRefEditPointerUp();
+            } else {
+                if (typeof onRefEditPointerMove === 'function') onRefEditPointerMove(mousePos);
+                return;
+            }
+        }
+    }
+
     if (typeof currentActiveTabId !== 'undefined' && currentActiveTabId === 'reference' && typeof isRefFreeMove !== 'undefined' && isRefFreeMove && typeof refTransformState !== 'undefined' && refTransformState.action) {
         const ref = referenceArray[currentReference];
 
@@ -4063,7 +4305,7 @@ canvas.onpointermove = (e) => {
                     obj.pos.x = rnd(initialBox.cx + (basePos.x - initialBox.cx) * actualScale);
                     obj.pos.y = rnd(initialBox.cy + (basePos.y - initialBox.cy) * actualScale);
                 } else {
-                    const newPad = Math.max(0.015, newSize * WT_TEXT_SIZE_SCALE * 0.14);
+                    const newPad = newSize * WT_TEXT_SIZE_SCALE * 0.14;
                     const originX = initialBox.cx + originLocalX;
                     const originY = initialBox.cy + originLocalY;
                     const edgeRelX = (signX === 1 ? u0.minX : u0.maxX) - basePos.x;
@@ -4332,6 +4574,10 @@ canvas.onpointerup = (e) => {
     }
 
     if (e.button === 0) {
+        if (typeof isRefEditStrokeActive === 'function' && isRefEditStrokeActive()) {
+            if (typeof onRefEditPointerUp === 'function') onRefEditPointerUp();
+            return;
+        }
 
         if (typeof isRefFreeMove !== 'undefined' && isRefFreeMove && typeof refTransformState !== 'undefined' && refTransformState.action) {
             refTransformState.action = null;
@@ -4518,6 +4764,7 @@ canvas.onpointerup = (e) => {
 };
 
 canvas.onpointercancel = (e) => {
+    if (typeof cancelRefEditStroke === 'function') cancelRefEditStroke();
     if (e.pointerType === 'touch') {
         activeTouches.delete(e.pointerId);
         clearTimeout(longPressTimeout);

@@ -23,7 +23,7 @@ function popRedo() {
                 unselectAnyObjects();
                 showInfo(null);
             }
-            undoEvent = { type: 'delete', data: { id, object } };
+            undoEvent = { type: 'delete', data: data };
             break;
         }
         case 'move': {
@@ -73,11 +73,15 @@ function popRedo() {
                     }
                 }
             }
-            if (data.added) {
-                for (const item of data.added) {
-                    if (!objects.has(item.id)) {
-                        item.object.selected = false;
-                        objects.set(item.id, item.object);
+            if (data.added && data.added.length > 0) {
+                if (typeof restoreObjectsWithAnchors === 'function') {
+                    restoreObjectsWithAnchors(data.added);
+                } else {
+                    for (const item of data.added) {
+                        if (!objects.has(item.id)) {
+                            item.object.selected = false;
+                            objects.set(item.id, item.object);
+                        }
                     }
                 }
             }
@@ -131,6 +135,13 @@ function popRedo() {
             if (data && data.newOrder) {
                 if (typeof applyObjectsOrder === 'function') applyObjectsOrder(data.newOrder);
                 undoEvent = { type: 'reorder', data: data };
+            }
+            break;
+        }
+        case 'ref_edit': {
+            if (typeof applyRefEditHistory === 'function') {
+                applyRefEditHistory(data, true);
+                undoEvent = { type: 'ref_edit', data: data };
             }
             break;
         }

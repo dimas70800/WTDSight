@@ -763,7 +763,6 @@ function mergeAndApplyHatchLines(finalItems) {
                         curSeg.end = merged.end;
                         curSeg.mergedIds.push(existing.id);
                         deletedObjects.push({ id: existing.id, object: existing.object });
-                        objects.delete(existing.id);
                         existingLineEntries.splice(i, 1);
                         mergedWithExisting = true;
                         break;
@@ -791,6 +790,13 @@ function mergeAndApplyHatchLines(finalItems) {
             }
 
             mergedLinesToAdd.push(curSeg);
+        }
+
+        if (deletedObjects.length > 0) {
+            if (typeof captureDeleteAnchors === 'function') captureDeleteAnchors(deletedObjects, objects);
+            for (let i = 0; i < deletedObjects.length; i++) {
+                objects.delete(deletedObjects[i].id);
+            }
         }
 
         for (const line of mergedLinesToAdd) {
@@ -852,8 +858,12 @@ function mergeAndApplyHatchLines(finalItems) {
         for (const item of newObjects) {
             objects.delete(item.id);
         }
-        for (const item of deletedObjects) {
-            objects.set(item.id, item.object);
+        if (typeof restoreObjectsWithAnchors === 'function') {
+            restoreObjectsWithAnchors(deletedObjects);
+        } else {
+            for (const item of deletedObjects) {
+                objects.set(item.id, item.object);
+            }
         }
         refreshObjectsList(true);
         return;

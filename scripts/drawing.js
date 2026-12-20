@@ -81,6 +81,7 @@ function startDrawing(pos) {
 }
 
 function endDrawing(pos) {
+    if (tool !== "lines" && tool !== "quads") return;
     if (tool === "lines" && startPos == null) return;
 
     const roundedPos = {
@@ -537,7 +538,9 @@ function showInfo(id) {
                 if (typeof notifyLayerLocked === 'function') notifyLayerLocked();
                 return;
             }
-            pushEvent("delete", { id: selectedId, object: obj });
+            const delItem = { id: selectedId, object: obj };
+            if (typeof captureDeleteAnchors === 'function') captureDeleteAnchors([delItem], objects);
+            pushEvent("delete", delItem);
             deleteObject(selectedId);
         }
     }
@@ -1392,6 +1395,7 @@ function applyOptimizationResults(results) {
     if (typeof unselectAnyObjects === 'function') unselectAnyObjects();
     if (typeof showInfo === 'function') showInfo(null);
 
+    if (typeof captureDeleteAnchors === 'function') captureDeleteAnchors(deletedObjects, originalKeys);
     pushEvent("replace_multiple", { added: addedObjects, deleted: deletedObjects });
     refreshObjectsList(true);
 

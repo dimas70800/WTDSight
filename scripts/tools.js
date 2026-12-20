@@ -17,6 +17,8 @@ function switchTool(targetId) {
     tool = targetId;
 
     // Очистка состояний
+    if (typeof cancelRefEditStroke === 'function') cancelRefEditStroke();
+    if (typeof canvas !== 'undefined') canvas.style.cursor = '';
     if (typeof clearIntermediateDrawing === 'function') clearIntermediateDrawing();
     if (targetId === "vectorize") {
         if (typeof toggleVectorizePanel === 'function') toggleVectorizePanel(true);

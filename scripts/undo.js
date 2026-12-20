@@ -104,6 +104,60 @@ function setObjectVertexCoord(obj, index, value) {
     }
 }
 
+function captureDeleteAnchors(items, source = objects) {
+    if (!items || !items.length || !source) return;
+    const byId = new Map();
+    for (const it of items) byId.set(it.id, it);
+
+    const ordered = [], pending = [];
+    for (const entry of (source instanceof Map ? source.keys() : source)) {
+        const k = Array.isArray(entry) ? entry[0] : entry;
+        if (byId.has(k)) {
+            const it = byId.get(k);
+            byId.delete(k);
+            ordered.push(it);
+            pending.push(it);
+        } else if (pending.length) {
+            for (const it of pending) it.insertBefore = k;
+            pending.length = 0;
+            if (byId.size === 0) break;
+        }
+    }
+    for (const it of pending) it.insertBefore = null;
+    if (ordered.length === items.length && items.length > 1) {
+        items.length = 0;
+        for (const it of ordered) items.push(it);
+    }
+}
+
+function restoreObjectsWithAnchors(items, targetMap = objects) {
+    if (!items || !items.length) return;
+    const beforeMap = new Map(), tail = [];
+    for (const item of items) {
+        if (!item || targetMap.has(item.id)) continue;
+        item.object.selected = false;
+        if (item.insertBefore != null && targetMap.has(item.insertBefore)) {
+            let b = beforeMap.get(item.insertBefore);
+            if (!b) beforeMap.set(item.insertBefore, b = []);
+            b.push(item);
+        } else {
+            tail.push(item);
+        }
+    }
+    if (beforeMap.size === 0) {
+        for (const it of tail) targetMap.set(it.id, it.object);
+        return;
+    }
+    const prev = Array.from(targetMap.entries());
+    targetMap.clear();
+    for (const [k, v] of prev) {
+        const b = beforeMap.get(k);
+        if (b) for (const it of b) targetMap.set(it.id, it.object);
+        targetMap.set(k, v);
+    }
+    for (const it of tail) targetMap.set(it.id, it.object);
+}
+
 function applyObjectsOrder(orderIds) {
     if (!Array.isArray(orderIds) || orderIds.length === 0) return;
     const nextEntries = [];
@@ -151,11 +205,10 @@ function popEvent() {
             break;
         }
         case 'delete': {
-            const { id, object } = data;
+            const { id, object, insertBefore } = data;
             if (objects.has(id)) break;
-            object.selected = false;
-            objects.set(id, object);
-            redoEvent = { type: 'delete', data: { id, object } };
+            restoreObjectsWithAnchors([{ id, object, insertBefore }]);
+            redoEvent = { type: 'delete', data: data };
             break;
         }
         case 'move': {
@@ -187,30 +240,21 @@ function popEvent() {
         }
 
         case 'delete_multiple': {
-            for (const item of data) {
-                if (!objects.has(item.id)) {
-                    item.object.selected = false;
-                    objects.set(item.id, item.object);
-                }
-            }
+            restoreObjectsWithAnchors(data);
             redoEvent = { type: 'delete_multiple', data: data };
             break;
         }
         case 'replace_multiple': {
-            if (data.added) {
+            if (data.added && data.added.length > 0) {
+                captureDeleteAnchors(data.added, objects);
                 for (const item of data.added) {
                     if (objects.has(item.id)) {
                         objects.delete(item.id);
                     }
                 }
             }
-            if (data.deleted) {
-                for (const item of data.deleted) {
-                    if (!objects.has(item.id)) {
-                        item.object.selected = false;
-                        objects.set(item.id, item.object);
-                    }
-                }
+            if (data.deleted && data.deleted.length > 0) {
+                restoreObjectsWithAnchors(data.deleted);
             }
 
             if (typeof unselectAnyObjects === 'function') unselectAnyObjects();
@@ -259,12 +303,7 @@ function popEvent() {
             }
 
             if (deletedObjects && deletedObjects.length > 0) {
-                for (const item of deletedObjects) {
-                    if (!objects.has(item.id)) {
-                        item.object.selected = false;
-                        objects.set(item.id, item.object);
-                    }
-                }
+                restoreObjectsWithAnchors(deletedObjects);
             }
 
             if (typeof renderLayersUI === 'function') renderLayersUI();
@@ -277,6 +316,13 @@ function popEvent() {
             if (data && data.prevOrder) {
                 applyObjectsOrder(data.prevOrder);
                 redoEvent = { type: 'reorder', data: data };
+            }
+            break;
+        }
+        case 'ref_edit': {
+            if (typeof applyRefEditHistory === 'function') {
+                applyRefEditHistory(data, false);
+                redoEvent = { type: 'ref_edit', data: data };
             }
             break;
         }

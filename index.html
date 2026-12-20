@@ -178,6 +178,83 @@
                                     style="width: 100%; margin-top: 10px; display: flex; align-items: center; justify-content: center; gap: 6px;">
                                     <span id="refEnhanceBtnText">Улучшить фото</span>
                                 </button>
+
+                                <button id="refEditBtn" onclick="toggleRefEditMenu()"
+                                    style="width: 100%; margin-top: 2px; display: flex; align-items: center; justify-content: center; gap: 6px;">
+                                    <span id="refEditBtnText">Редактировать изображение</span>
+                                </button>
+
+                                <div id="refEditPanel"
+                                    style="display: none; flex-direction: column; gap: 8px; margin-top: 4px; padding: 10px; background: var(--input-bg); border: 1px solid var(--border-col); border-radius: 6px;">
+                                    <button type="button" id="refEditResetBtn" onclick="resetRefImageToOriginal()"
+                                        style="width: 100%; font-size: 14px;">
+                                        <span id="refEditResetBtnText">Вернуть к оригиналу</span>
+                                    </button>
+                                    <div style="display: flex; justify-content: space-evenly; flex-direction: row; gap: 6px;">
+                                        <button type="button" id="refEditToolBrushBtn" onclick="setRefEditTool('brush')"
+                                            style="width: 50px; height: 50px; padding: 7px; display: flex; align-items: center; justify-content: center;">
+                                            <img src="images/brushTool.svg" alt="Brush" style="height: 100%; width: 100%; pointer-events: none;">
+                                        </button>
+                                        <button type="button" id="refEditToolNormalBtn" onclick="setRefEditTool('normal')"
+                                            style="width: 50px; height: 50px; padding: 7px; display: flex; align-items: center; justify-content: center;">
+                                            <img src="images/eraserTool.svg" alt="Eraser" style="height: 100%; width: 100%; pointer-events: none;">
+                                        </button>
+                                        <button type="button" id="refEditToolRestoreBtn" onclick="setRefEditTool('restore')"
+                                            style="width: 50px; height: 50px; padding: 7px; display: flex; align-items: center; justify-content: center;">
+                                            <img src="images/restoreEraser.svg" alt="Restore" style="height: 100%; width: 100%; pointer-events: none;">
+                                        </button>
+                                        <button type="button" id="refEditToolMagicBtn" onclick="setRefEditTool('magic')"
+                                            style="width: 50px; height: 50px; padding: 7px; display: flex; align-items: center; justify-content: center;">
+                                            <img src="images/magicEraser.svg" alt="Magic Eraser" style="height: 100%; width: 100%; pointer-events: none;">
+                                        </button>
+                                    </div>
+
+                                    <div id="refEditBrushSettings" style="display: flex; flex-direction: column; gap: 8px;">
+                                        <div id="refEditColorContainer" style="display: none; justify-content: space-between; align-items: center; gap: 8px;">
+                                            <span id="refEditColorLabel" style="font-size: 14px;">Цвет</span>
+                                            <input type="color" id="refEditColorInput" value="#000000"
+                                                style="width: 44px; height: 28px; padding: 0; border: 1px solid var(--border-col); border-radius: 4px; background: transparent; cursor: pointer;">
+                                        </div>
+                                        <div style="display: flex; flex-direction: column; gap: 4px;">
+                                            <span id="refEditThicknessLabel" style="font-size: 14px;">Толщина</span>
+                                            <div style="display: flex; align-items: center; gap: 8px;">
+                                                <input type="range" id="refEditThicknessInput" min="1" max="200" value="25" step="1"
+                                                    oninput="syncRefEditThickness(this.value)">
+                                                <input type="number" id="refEditThicknessNumber" min="1" max="200" value="25" step="1" style="width: 58px;"
+                                                    oninput="syncRefEditThickness(this.value)">
+                                            </div>
+                                        </div>
+                                        <div style="display: flex; flex-direction: column; gap: 4px;">
+                                            <span id="refEditHardnessLabel" style="font-size: 14px;">Жесткость</span>
+                                            <div style="display: flex; align-items: center; gap: 8px;">
+                                                <input type="range" id="refEditHardnessInput" min="0" max="100" value="100" step="1"
+                                                    oninput="syncRefEditHardness(this.value)">
+                                                <input type="number" id="refEditHardnessNumber" min="0" max="100" value="100" step="1" style="width: 58px;"
+                                                    oninput="syncRefEditHardness(this.value)">
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div id="refEditMagicSettings" style="display: none; flex-direction: column; gap: 8px;">
+                                        <div style="display: flex; flex-direction: column; gap: 4px;">
+                                            <span id="refEditToleranceLabel" style="font-size: 14px;">Чувствительность</span>
+                                            <div style="display: flex; align-items: center; gap: 8px;">
+                                                <input type="range" id="refEditToleranceInput" min="0" max="255" value="32" step="1"
+                                                    oninput="syncRefEditTolerance(this.value)">
+                                                <input type="number" id="refEditToleranceNumber" min="0" max="255" value="32" step="1" style="width: 58px;"
+                                                    oninput="syncRefEditTolerance(this.value)">
+                                            </div>
+                                        </div>
+                                        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px;">
+                                            <input type="checkbox" id="refEditAllColorsCheckbox" style="transform: scale(1.15); flex-shrink: 0;">
+                                            <span id="refEditAllColorsLabel" style="font-size: 14px;">Удалять цвет по всему фото</span>
+                                        </label>
+                                        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px;">
+                                            <input type="checkbox" id="refEditAntiAliasCheckbox" checked style="transform: scale(1.15); flex-shrink: 0;">
+                                            <span id="refEditAntiAliasLabel" style="font-size: 14px;">Сглаживание краев</span>
+                                        </label>
+                                    </div>
+                                </div>
                             </div>
                             <div class="block-with-elem">
                                 <span id="selectImageTitle">Выбор изображения:</span>
@@ -708,18 +785,22 @@
                                 </button>
                             </div>
                             <div class="block-with-elem"
-                                style="display: flex; justify-content:space-evenly; flex-direction: row;">
+                                style="display: flex; justify-content:space-evenly; flex-direction: row; gap: 5px;">
                                 <button id="selModeAll" onclick="setSelectionMode('all')"
-                                    style="width: 60px; height: 60px;">
+                                    style="width: 54px; height: 54px;">
                                     <img src="images/allSelectIcon.svg" alt="Все" style="height: 100%; width: 100%;">
                                 </button>
                                 <button id="selModeLines" onclick="setSelectionMode('lines')"
-                                    style="width: 60px; height: 60px;">
+                                    style="width: 54px; height: 54px;">
                                     <img src="images/linesTool.svg" alt="Линии" style="height: 100%; width: 100%;">
                                 </button>
                                 <button id="selModeQuads" onclick="setSelectionMode('quads')"
-                                    style="width: 60px; height: 60px;">
+                                    style="width: 54px; height: 54px;">
                                     <img src="images/quadsTool.svg" alt="Квады" style="height: 100%; width: 100%;">
+                                </button>
+                                <button id="selModeText" onclick="setSelectionMode('text')"
+                                    style="width: 54px; height: 54px;">
+                                    <img src="images/textTool.svg" alt="Текст" style="height: 100%; width: 100%;">
                                 </button>
                             </div>
                         </div>
@@ -865,7 +946,7 @@
                         <div id="panel-eraser" class="panel-content">
                             <h2 class="panel-title" id="eraserTitleText">Ластик</h2>
                             <p style="font-size: 13px; color: #aaa; margin-top:0;" id="eraserDescription">
-                                Проведите по холсту, чтобы стереть линии или четырёхугольники
+                                Проведите по холсту, чтобы стереть линии, четырёхугольники или текст
                             </p>
 
                             <div class="block-with-elem" style="margin-top: 10px; margin-bottom: 10px;">
@@ -880,18 +961,22 @@
                                 </div>
                             </div>
                             <div class="block-with-elem"
-                                style="display: flex; justify-content:space-evenly; flex-direction: row;">
+                                style="display: flex; justify-content:space-evenly; flex-direction: row; gap: 5px;">
                                 <button id="eraserModeAll" onclick="setEraserMode('all')"
-                                    style="width: 60px; height: 60px;">
+                                    style="width: 54px; height: 54px;">
                                     <img src="images/allSelectIcon.svg" alt="Все" style="height: 100%; width: 100%;">
                                 </button>
                                 <button id="eraserModeLines" onclick="setEraserMode('lines')"
-                                    style="width: 60px; height: 60px;">
+                                    style="width: 54px; height: 54px;">
                                     <img src="images/linesTool.svg" alt="Линии" style="height: 100%; width: 100%;">
                                 </button>
                                 <button id="eraserModeQuads" onclick="setEraserMode('quads')"
-                                    style="width: 60px; height: 60px;">
+                                    style="width: 54px; height: 54px;">
                                     <img src="images/quadsTool.svg" alt="Квады" style="height: 100%; width: 100%;">
+                                </button>
+                                <button id="eraserModeText" onclick="setEraserMode('text')"
+                                    style="width: 54px; height: 54px;">
+                                    <img src="images/textTool.svg" alt="Текст" style="height: 100%; width: 100%;">
                                 </button>
                             </div>
                         </div>
@@ -1207,7 +1292,116 @@
                         <span id="themeTitleText">Тема интерфейса:</span>
                         <button onclick="toggleTheme()" style="padding: 8px 15px;" id="changeThemeLabel">Сменить
                             тему</button>
+                    </div>
+                    <div class="settings-row" id="atmosphereSettingsRow" style="flex-direction: column; align-items: stretch; gap: 8px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 10px; flex-wrap: wrap;">
+                            <span id="atmosphereTitleText">Тематика:</span>
+                            <div style="display: flex; align-items: center; gap: 6px;">
+                                <button id="atmosphereSettingsBtn" type="button" class="atmosphere-gear-btn" aria-expanded="false" aria-controls="atmosphereSettingsPanel" style="display: none;">
+                                    <img src="images/settings.svg" alt="Settings" style="width: 20px; height: 20px; pointer-events: none;">
+                                </button>
+                                <select id="atmosphereSelect" style="min-width: 150px; height: 36px;">
+                                    <option value="standard" id="atmosphereOptStandard">Стандартная</option>
+                                    <option value="newyear" id="atmosphereOptNewYear">Новогодняя</option>
+                                </select>
+                            </div>
                         </div>
+                        <div id="atmosphereSettingsPanel" class="atmosphere-settings-panel" style="display: none;">
+                            <div class="atmosphere-split-grid">
+                                <div class="atmosphere-split-col" id="snowWindSection">
+                                    <div class="wind-header-row" id="snowWindToggleBtn">
+                                        <span id="snowWindLabel">Ветер</span>
+                                        <div class="wind-header-status">
+                                            <span id="snowWindValueText">Штиль</span>
+                                        </div>
+                                    </div>
+                                    <div id="snowWindBody" class="wind-pad-body">
+                                        <div id="snowWindPad" class="wind-pad" role="slider" aria-label="Wind direction and strength" tabindex="0">
+                                            <canvas id="snowWindPadCanvas" class="wind-pad-canvas"></canvas>
+                                        </div>
+                                        <label class="atmosphere-checkbox-row">
+                                            <input type="checkbox" id="snowWindRandomCheckBox" style="transform: scale(1.2);">
+                                            <span id="snowWindRandomLabel">Случайное направление</span>
+                                        </label>
+                                    </div>
+                                </div>
+                                <div class="atmosphere-split-col atmosphere-right-col">
+                                    <div class="atmosphere-control-group">
+                                        <div class="atmosphere-control-header">
+                                            <span id="snowIntensityLabel">Интенсивность снега</span>
+                                            <span id="snowIntensityVal">50%</span>
+                                        </div>
+                                        <input type="range" id="snowIntensitySlider" min="10" max="100" step="5" value="50">
+                                    </div>
+                                    <div class="atmosphere-control-group">
+                                        <div class="atmosphere-control-header">
+                                            <span id="snowOpacityLabel">Непрозрачность</span>
+                                            <span id="snowOpacityVal">100%</span>
+                                        </div>
+                                        <input type="range" id="snowOpacitySlider" min="10" max="100" step="5" value="100">
+                                    </div>
+                                    <label class="atmosphere-checkbox-row">
+                                        <input type="checkbox" id="snowMeltCheckBox" checked style="transform: scale(1.2);">
+                                        <span id="snowMeltLabel">Таяние снега</span>
+                                    </label>
+                                    <label class="atmosphere-checkbox-row">
+                                        <input type="checkbox" id="snowBottomDriftCheckBox" checked style="transform: scale(1.2);">
+                                        <span id="snowBottomDriftLabel">Сугроб внизу</span>
+                                    </label>
+                                    <button id="snowClearBtn" type="button" class="snow-clear-btn">Убрать снег</button>
+                                </div>
+                            </div>
+                            <div class="garland-settings-divider">
+                                <label class="atmosphere-checkbox-row">
+                                    <input type="checkbox" id="garlandEnabledCheckBox" checked style="transform: scale(1.2);">
+                                    <span id="garlandEnabledLabel">Гирлянда</span>
+                                </label>
+                                <div id="garlandControlsGroup" class="garland-controls-grid">
+                                    <div class="atmosphere-control-group">
+                                        <div class="atmosphere-control-header">
+                                            <span id="garlandDensityLabel">Плотность</span>
+                                            <span id="garlandDensityVal">25</span>
+                                        </div>
+                                        <input type="range" id="garlandDensitySlider" min="8" max="40" step="1" value="25">
+                                    </div>
+                                    <div class="atmosphere-control-group">
+                                        <div class="atmosphere-control-header">
+                                            <span id="garlandGlowLabel">Яркость свечения</span>
+                                            <span id="garlandGlowVal">100%</span>
+                                        </div>
+                                        <input type="range" id="garlandGlowSlider" min="0" max="150" step="5" value="100">
+                                    </div>
+                                    <div class="atmosphere-control-group">
+                                        <span id="garlandModeLabel" style="font-size: 14px;">Режим работы</span>
+                                        <select id="garlandModeSelect" style="width: 100%; height: 34px;">
+                                            <option value="combination" id="garlandModeCombination">Смешанный</option>
+                                            <option value="inWaves" id="garlandModeInWaves">Волнами</option>
+                                            <option value="sequential" id="garlandModeSequential">Последовательно</option>
+                                            <option value="sloGlo" id="garlandModeSloGlo">Медленное свечение</option>
+                                            <option value="chasing" id="garlandModeChasing">Вспышки</option>
+                                            <option value="slowFade" id="garlandModeSlowFade">Затухание</option>
+                                            <option value="twinkle" id="garlandModeTwinkle">Мерцание</option>
+                                            <option value="steady" id="garlandModeSteady">Постоянный свет</option>
+                                        </select>
+                                    </div>
+                                    <div class="atmosphere-control-group">
+                                        <span id="garlandPaletteLabel" style="font-size: 14px;">Цветовая палитра</span>
+                                        <select id="garlandPaletteSelect" style="width: 100%; height: 34px;">
+                                            <option value="fourColors" id="garlandPalFour" selected>Простые цвета</option>
+                                            <option value="classicVintage" id="garlandPalVintage">Классический винтаж</option>
+                                            <option value="classicPhoto" id="garlandPalRetro">Ретро</option>
+                                            <option value="multicolor" id="garlandPalMulti">Разноцветная</option>
+                                            <option value="custom" id="garlandPalCustom">Свой цвет</option>
+                                        </select>
+                                        <div id="garlandCustomColorRow" class="garland-custom-color-row" style="display: none;">
+                                            <span id="garlandCustomColorLabel" style="font-size: 14px;">Цвет лампочек</span>
+                                            <input type="color" id="garlandCustomColorInput" value="#ff5e3a" style="width: 40px; height: 26px; padding: 0; border: 1px solid var(--border-col); border-radius: 4px; background: transparent; cursor: pointer;">
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                         <div class="settings-row" id="gdriveSettingsRow" style="flex-direction: column; align-items: stretch; gap: 8px;">
                             <div style="display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 10px; flex-wrap: wrap;">
                                 <span id="gdriveSyncTitle">Синхронизация с Google Диском</span>
@@ -1564,6 +1758,10 @@
         </div>
     </div>
 
+    <canvas id="snowCanvasBack" class="snow-overlay-canvas snow-layer-back" aria-hidden="true"></canvas>
+    <div id="garlandLayer" class="garland-layer" aria-hidden="true" style="display: none;"></div>
+    <canvas id="snowCanvasFront" class="snow-overlay-canvas snow-layer-front" aria-hidden="true"></canvas>
+
     <script src="scripts/clipper.js"></script>
     <script src="scripts/earcut.min.js"></script>
     <script src="scripts/ui-manager.js"></script>
@@ -1579,6 +1777,7 @@
     <script src="scripts/redo.js"></script>
     <script src="scripts/ort.all.min.js"></script>
     <script src="scripts/reference.js"></script>
+    <script src="scripts/reference-edit.js"></script>
     <script src="scripts/tools.js"></script>
     <script src="scripts/curve.js"></script>
     <script src="scripts/canvas.js"></script>
@@ -1594,6 +1793,7 @@
     <script src="scripts/shapes.js"></script>
     <script src="scripts/eraser.js"></script>
     <script src="scripts/tool-guides.js"></script>
+    <script src="scripts/theme.js"></script>
 </body>
 
 </html>

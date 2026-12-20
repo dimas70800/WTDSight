@@ -10,7 +10,9 @@ function createEmptyReference() {
         opacity: 0.5,
         url: null,
         fileName: "",
-        originalBlob: null
+        originalBlob: null,
+        editedBlob: null,
+        editBlobDirty: false
     };
 }
 
@@ -72,9 +74,15 @@ async function saveReferencesToStorage() {
             }
         }
 
-        const dataToSave = {
-            currentIndex: savedCurrentIdx,
-            items: validRefs.map(ref => ({
+        const serializedItems = [];
+        for (const ref of validRefs) {
+            let editedBlob = ref.editedBlob || null;
+            if (ref.editCanvas && (!editedBlob || ref.editBlobDirty)) {
+                editedBlob = await new Promise((resolve) => ref.editCanvas.toBlob(resolve, "image/png"));
+                ref.editedBlob = editedBlob;
+                ref.editBlobDirty = false;
+            }
+            serializedItems.push({
                 size: ref.size,
                 x: ref.x,
                 y: ref.y,
@@ -82,8 +90,14 @@ async function saveReferencesToStorage() {
                 opacity: ref.opacity,
                 fileName: ref.fileName || "",
                 url: ref.url || null,
-                blob: ref.originalBlob || null
-            }))
+                blob: ref.originalBlob || null,
+                editedBlob: editedBlob
+            });
+        }
+
+        const dataToSave = {
+            currentIndex: savedCurrentIdx,
+            items: serializedItems
         };
         const tx = db.transaction(REF_STORE_NAME, "readwrite");
         const store = tx.objectStore(REF_STORE_NAME);
@@ -164,13 +178,22 @@ async function loadReferencesFromStorage() {
             ref.fileName = item.fileName || "";
             ref.url = item.url || null;
             ref.originalBlob = item.blob || null;
+            ref.editedBlob = item.editedBlob || null;
+            ref.editBlobDirty = false;
+
+            const hasEdited = !!item.editedBlob;
 
             if (item.blob) {
                 const blobUrl = URL.createObjectURL(item.blob);
                 const img = new Image();
                 img.onload = () => {
-                    ref.obj = img;
                     ref.originalObj = img;
+                    if (!ref.editSource) {
+                        ref.editSource = img;
+                    }
+                    if (!hasEdited && !ref.editCanvas) {
+                        ref.obj = img;
+                    }
                     if (typeof setReferenceMenu === 'function') setReferenceMenu();
                 };
                 img.src = blobUrl;
@@ -178,11 +201,38 @@ async function loadReferencesFromStorage() {
                 const img = new Image();
                 img.crossOrigin = "Anonymous";
                 img.onload = () => {
-                    ref.obj = img;
                     ref.originalObj = img;
+                    if (!ref.editSource) {
+                        ref.editSource = img;
+                    }
+                    if (!hasEdited && !ref.editCanvas) {
+                        ref.obj = img;
+                    }
                     if (typeof setReferenceMenu === 'function') setReferenceMenu();
                 };
                 img.src = item.url;
+            }
+
+            if (hasEdited) {
+                const editedUrl = URL.createObjectURL(item.editedBlob);
+                const editedImg = new Image();
+                editedImg.onload = () => {
+                    const ew = editedImg.naturalWidth || editedImg.width;
+                    const eh = editedImg.naturalHeight || editedImg.height;
+                    if (ew && eh) {
+                        const c = document.createElement('canvas');
+                        c.width = ew;
+                        c.height = eh;
+                        const cCtx = c.getContext('2d', { willReadFrequently: true });
+                        cCtx.drawImage(editedImg, 0, 0, ew, eh);
+                        ref.editCanvas = c;
+                        ref.obj = c;
+                        ref.restoreGhostDirty = true;
+                    }
+                    URL.revokeObjectURL(editedUrl);
+                    if (typeof setReferenceMenu === 'function') setReferenceMenu();
+                };
+                editedImg.src = editedUrl;
             }
             referenceArray.push(ref);
         }
@@ -317,6 +367,7 @@ if (refFileInputElem) {
         if (!file) return;
 
         const ref = referenceArray[currentReference];
+        if (typeof resetRefEditState === 'function') resetRefEditState(ref);
         revokeReferenceBlobs(ref);
         ref.fileName = file.name;
         ref.originalBlob = file;
@@ -339,6 +390,7 @@ if (refFileInputElem) {
 function setReferenceSrc(url) {
     if (typeof abortCurrentEnhancement === 'function') abortCurrentEnhancement();
     const ref = referenceArray[currentReference];
+    if (typeof resetRefEditState === 'function') resetRefEditState(ref);
     revokeReferenceBlobs(ref);
     ref.fileName = "";
     ref.originalBlob = null;
@@ -511,6 +563,9 @@ function setReferenceMenu() {
     }
     if (typeof updateRefEnhanceButtonState === 'function') {
         updateRefEnhanceButtonState();
+    }
+    if (typeof updateRefEditButtonState === 'function') {
+        updateRefEditButtonState();
     }
 }
 
@@ -730,6 +785,7 @@ function abortCurrentEnhancement() {
     if (isEnhancing) {
         isEnhancing = false;
         updateRefEnhanceButtonState();
+        if (typeof updateRefEditButtonState === 'function') updateRefEditButtonState();
     }
 }
 
@@ -740,6 +796,7 @@ async function enhanceReferencePhoto() {
 
     isEnhancing = true;
     updateRefEnhanceButtonState();
+    if (typeof updateRefEditButtonState === 'function') updateRefEditButtonState();
 
     const btnText = el("refEnhanceBtnText");
     const loadingLabel = (typeof lang !== 'undefined' && lang === en ? "Loading..." : "Загрузка...");
@@ -906,6 +963,7 @@ async function enhanceReferencePhoto() {
         ref.originalObj = srcImg;
         ref.obj = resultImg;
         ref.isEnhanced = true;
+        if (typeof resetRefEditState === 'function') resetRefEditState(ref);
 
         if (typeof render === 'function') render();
     } catch (err) {
@@ -923,6 +981,7 @@ async function enhanceReferencePhoto() {
         cachedModelBuffer = null;
         isEnhancing = false;
         updateRefEnhanceButtonState();
+        if (typeof updateRefEditButtonState === 'function') updateRefEditButtonState();
     }
 }
 

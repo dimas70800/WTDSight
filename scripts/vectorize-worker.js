@@ -1396,13 +1396,12 @@ function runTextColorGeneration(imageData, params) {
     const W = imageData.width;
     const H = imageData.height;
     const targetData = imageData.data;
+    const N = W * H;
 
     const targetBudget = Math.max(1, parseInt(params.budget, 10) || 4000);
     const edgeSensitivity = Math.max(0.1, parseFloat(params.edgeSensitivity) || 1.0);
     const clampToRect = params.clampToRect !== false;
-    const candidatesPerStep = 30;
-    const mutationsPerStep = 50;
-    const yieldInterval = 60;
+    const yieldInterval = 100;
 
     let hasAlpha = false;
     for (let y = 0; y < H; y += 2) {
@@ -1416,10 +1415,22 @@ function runTextColorGeneration(imageData, params) {
     }
 
     const ALPHA_THRESHOLD = 96;
-    const solidMask = new Uint8Array(W * H);
+    const solidMask = new Uint8Array(N);
     const solidPixels = [];
-    for (let i = 0; i < W * H; i++) {
-        const isSolid = (!hasAlpha || targetData[i * 4 + 3] >= ALPHA_THRESHOLD) ? 1 : 0;
+    const targetR = new Uint8Array(N);
+    const targetG = new Uint8Array(N);
+    const targetB = new Uint8Array(N);
+    const targetA = new Uint8Array(N);
+    const targetSq = new Int32Array(N);
+    for (let i = 0; i < N; i++) {
+        const i4 = i * 4;
+        const r = targetData[i4], g = targetData[i4 + 1], b = targetData[i4 + 2], a = targetData[i4 + 3];
+        targetR[i] = r;
+        targetG[i] = g;
+        targetB[i] = b;
+        targetA[i] = a;
+        targetSq[i] = r * r + g * g + b * b;
+        const isSolid = (!hasAlpha || a >= ALPHA_THRESHOLD) ? 1 : 0;
         solidMask[i] = isSolid;
         if (isSolid) solidPixels.push(i);
     }
@@ -1429,270 +1440,343 @@ function runTextColorGeneration(imageData, params) {
         return;
     }
 
-    const canvasBuffer = new Uint8ClampedArray(W * H * 4);
-    const sealedMask = hasAlpha ? new Uint8Array(W * H) : null;
-
-    if (!hasAlpha) {
-        let totalR = 0, totalG = 0, totalB = 0;
-        const totalPixels = W * H;
-        for (let i = 0; i < targetData.length; i += 4) {
-            totalR += targetData[i];
-            totalG += targetData[i + 1];
-            totalB += targetData[i + 2];
-        }
-        const avgR = (totalR / totalPixels) | 0;
-        const avgG = (totalG / totalPixels) | 0;
-        const avgB = (totalB / totalPixels) | 0;
-        for (let i = 0; i < canvasBuffer.length; i += 4) {
-            canvasBuffer[i] = avgR;
-            canvasBuffer[i + 1] = avgG;
-            canvasBuffer[i + 2] = avgB;
-            canvasBuffer[i + 3] = 255;
-        }
+    const curR = new Float32Array(N);
+    const curG = new Float32Array(N);
+    const curB = new Float32Array(N);
+    const covFlag = new Uint8Array(N);
+    const UNCOV_ERR_BASE = 55000;
+    const errBuf = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+        errBuf[i] = solidMask[i] ? UNCOV_ERR_BASE : 0;
     }
 
-    let alphaDistMap = null;
+    let exactDistMap = null;
     if (hasAlpha) {
-        alphaDistMap = new Float32Array(W * H);
-        const INF = 1e6;
-        for (let y = 0; y < H; y++) {
-            const row = y * W;
-            for (let x = 0; x < W; x++) {
-                const idx = row + x;
-                if (!solidMask[idx]) {
-                    alphaDistMap[idx] = 0;
-                } else if (clampToRect) {
-                    const borderD = Math.min(x + 1, W - x, y + 1, H - y);
-                    alphaDistMap[idx] = Math.min(INF, borderD);
-                } else {
-                    alphaDistMap[idx] = INF;
+        const INF = 1e9;
+        const maxDim = Math.max(W, H);
+        const f = new Float32Array(maxDim), d = new Float32Array(maxDim);
+        const v = new Int32Array(maxDim), z = new Float32Array(maxDim + 1);
+        const gridD = new Float32Array(N);
+
+        function edt1d(len) {
+            let k = 0;
+            v[0] = 0; z[0] = -INF; z[1] = INF;
+            for (let q = 1; q < len; q++) {
+                let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+                while (s <= z[k]) {
+                    k--;
+                    s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
                 }
+                k++; v[k] = q; z[k] = s; z[k + 1] = INF;
             }
+            k = 0;
+            for (let q = 0; q < len; q++) {
+                while (z[k + 1] < q) k++;
+                const dq = q - v[k];
+                d[q] = dq * dq + f[v[k]];
+            }
+        }
+
+        for (let x = 0; x < W; x++) {
+            for (let y = 0; y < H; y++) f[y] = solidMask[y * W + x] ? INF : 0;
+            edt1d(H);
+            for (let y = 0; y < H; y++) gridD[y * W + x] = d[y];
         }
         for (let y = 0; y < H; y++) {
             const row = y * W;
-            for (let x = 0; x < W; x++) {
-                const idx = row + x;
-                if (alphaDistMap[idx] > 0) {
-                    let d = alphaDistMap[idx];
-                    if (x > 0) d = Math.min(d, alphaDistMap[idx - 1] + 1);
-                    if (y > 0) {
-                        d = Math.min(d, alphaDistMap[idx - W] + 1);
-                        if (x > 0) d = Math.min(d, alphaDistMap[idx - W - 1] + 1.414);
-                        if (x < W - 1) d = Math.min(d, alphaDistMap[idx - W + 1] + 1.414);
-                    }
-                    alphaDistMap[idx] = d;
-                }
-            }
+            for (let x = 0; x < W; x++) f[x] = gridD[row + x];
+            edt1d(W);
+            for (let x = 0; x < W; x++) gridD[row + x] = Math.sqrt(d[x]);
         }
-        for (let y = H - 1; y >= 0; y--) {
-            const row = y * W;
-            for (let x = W - 1; x >= 0; x--) {
-                const idx = row + x;
-                if (alphaDistMap[idx] > 0) {
-                    let d = alphaDistMap[idx];
-                    if (x < W - 1) d = Math.min(d, alphaDistMap[idx + 1] + 1);
-                    if (y < H - 1) {
-                        d = Math.min(d, alphaDistMap[idx + W] + 1);
-                        if (x < W - 1) d = Math.min(d, alphaDistMap[idx + W + 1] + 1.414);
-                        if (x > 0) d = Math.min(d, alphaDistMap[idx + W - 1] + 1.414);
-                    }
-                    alphaDistMap[idx] = d;
-                }
-            }
-        }
+        exactDistMap = gridD;
     }
 
-    const edgeMap = new Uint8Array(W * H);
     const edgePixels = [];
-    const lum = (idx) => (targetData[idx] * 77 + targetData[idx + 1] * 150 + targetData[idx + 2] * 29) >> 8;
-
+    const lum = (idx) => (targetR[idx] * 77 + targetG[idx] * 150 + targetB[idx] * 29) >> 8;
     for (let y = 1; y < H - 1; y++) {
-        const rowAbove = (y - 1) * W;
-        const rowCurr = y * W;
-        const rowBelow = (y + 1) * W;
+        const rowAbove = (y - 1) * W, rowCurr = y * W, rowBelow = (y + 1) * W;
         for (let x = 1; x < W - 1; x++) {
             const pIdx = rowCurr + x;
             if (hasAlpha && !solidMask[pIdx]) continue;
-
-            const cLum = lum(pIdx * 4);
-            const sLum = (pi) => (!hasAlpha || solidMask[pi]) ? lum(pi * 4) : cLum;
-
-            const p00 = sLum(rowAbove + x - 1);
-            const p01 = sLum(rowAbove + x);
-            const p02 = sLum(rowAbove + x + 1);
-            const p10 = sLum(rowCurr + x - 1);
-            const p12 = sLum(rowCurr + x + 1);
-            const p20 = sLum(rowBelow + x - 1);
-            const p21 = sLum(rowBelow + x);
-            const p22 = sLum(rowBelow + x + 1);
-
-            const gx = (p02 + 2 * p12 + p22) - (p00 + 2 * p10 + p20);
-            const gy = (p20 + 2 * p21 + p22) - (p00 + 2 * p01 + p02);
-            const mag = Math.min(255, (Math.abs(gx) + Math.abs(gy)) >> 2);
-            edgeMap[pIdx] = mag;
-            if (mag > 15) {
-                edgePixels.push(pIdx);
-            }
+            const cLum = lum(pIdx);
+            const sLum = (pi) => (!hasAlpha || solidMask[pi]) ? lum(pi) : cLum;
+            const gx = (sLum(rowAbove + x + 1) + 2 * sLum(rowCurr + x + 1) + sLum(rowBelow + x + 1)) -
+                       (sLum(rowAbove + x - 1) + 2 * sLum(rowCurr + x - 1) + sLum(rowBelow + x - 1));
+            const gy = (sLum(rowBelow + x - 1) + 2 * sLum(rowBelow + x) + sLum(rowBelow + x + 1)) -
+                       (sLum(rowAbove + x - 1) + 2 * sLum(rowAbove + x) + sLum(rowAbove + x + 1));
+            if (((Math.abs(gx) + Math.abs(gy)) >> 2) > 25) edgePixels.push(pIdx);
         }
     }
 
-    const margin = hasAlpha ? 0.25 : Math.max(3, Math.floor(Math.min(W, H) * 0.015));
-    const alphaMargin = 0.42;
-    const insetStart = 9.0;
+    const TILE = 16;
+    const tW = Math.ceil(W / TILE), tH = Math.ceil(H / TILE), numTiles = tW * tH;
+    const tileErr = new Float64Array(numTiles);
+    let totalTileErr = 0;
 
-    function getMaxAllowedRadius(x, y, currentMaxR, extraInset = 0) {
+    function recomputeTileErr(tx, ty) {
+        const tid = ty * tW + tx, old = tileErr[tid];
+        const x0 = tx * TILE, x1 = Math.min(W, x0 + TILE);
+        const y0 = ty * TILE, y1 = Math.min(H, y0 + TILE);
+        let sum = 0;
+        for (let y = y0; y < y1; y++) {
+            const row = y * W;
+            for (let x = x0; x < x1; x++) sum += errBuf[row + x];
+        }
+        tileErr[tid] = sum;
+        totalTileErr += (sum - old);
+    }
+
+    for (let ty = 0; ty < tH; ty++) {
+        for (let tx = 0; tx < tW; tx++) recomputeTileErr(tx, ty);
+    }
+
+    function sampleErrorPixel() {
+        if (totalTileErr <= 0) return solidPixels[(Math.random() * solidPixels.length) | 0];
+        let target = Math.random() * totalTileErr, chosenTile = numTiles - 1;
+        for (let t = 0; t < numTiles; t++) {
+            target -= tileErr[t];
+            if (target <= 0) { chosenTile = t; break; }
+        }
+        const tx = chosenTile % tW, ty = (chosenTile / tW) | 0;
+        const x0 = tx * TILE, x1 = Math.min(W, x0 + TILE);
+        const y0 = ty * TILE, y1 = Math.min(H, y0 + TILE);
+
+        if (Math.random() < 0.55) {
+            let bestP = -1, bestE = -1;
+            for (let y = y0; y < y1; y++) {
+                const row = y * W;
+                for (let x = x0; x < x1; x++) {
+                    const p = row + x;
+                    if (solidMask[p] && errBuf[p] > bestE) { bestE = errBuf[p]; bestP = p; }
+                }
+            }
+            if (bestP >= 0) return bestP;
+        }
+        let tSum = tileErr[chosenTile] * Math.random(), lastValid = -1;
+        for (let y = y0; y < y1; y++) {
+            const row = y * W;
+            for (let x = x0; x < x1; x++) {
+                const p = row + x;
+                if (!solidMask[p]) continue;
+                lastValid = p;
+                tSum -= errBuf[p];
+                if (tSum <= 0) return p;
+            }
+        }
+        return lastValid >= 0 ? lastValid : solidPixels[(Math.random() * solidPixels.length) | 0];
+    }
+
+    const margin = hasAlpha ? 0.35 : Math.max(2, Math.floor(Math.min(W, H) * 0.01));
+
+    function getMaxAllowedRadiusFloat(cx, cy, currentMaxR) {
         let limit = currentMaxR;
         if (clampToRect) {
-            const edgeLimit = Math.min(
-                x + margin,
-                (W - 1 - x) + margin,
-                y + margin,
-                (H - 1 - y) + margin
-            );
-            limit = Math.min(limit, edgeLimit);
+            limit = Math.min(limit, cx + margin, (W - cx) + margin, cy + margin, (H - cy) + margin);
         }
-        if (hasAlpha && alphaDistMap) {
-            const d = alphaDistMap[y * W + x];
-            let alphaLimit;
-            if (d <= insetStart) {
-                alphaLimit = d + alphaMargin;
-            } else {
-                const inset = Math.min(2.4, (d - insetStart) * 0.20);
-                alphaLimit = Math.max(insetStart + alphaMargin, d - inset);
-            }
-            if (extraInset > 0) {
-                alphaLimit = Math.max(1, alphaLimit - extraInset);
-            }
+        if (hasAlpha && exactDistMap) {
+            const px = Math.max(0, Math.min(W - 1, Math.floor(cx)));
+            const py = Math.max(0, Math.min(H - 1, Math.floor(cy)));
+            const d = exactDistMap[py * W + px];
+            const shift = Math.hypot(cx - (px + 0.5), cy - (py + 0.5));
+            const effD = Math.max(0, d - shift);
+            const alphaLimit = effD <= 3.5
+                ? effD + 0.35
+                : Math.max(3.85, effD - Math.min(4.2, 0.40 + (effD - 3.5) * 0.07));
             limit = Math.min(limit, alphaLimit);
         }
-        return Math.max(1, limit);
+        return Math.max(0.75, limit);
     }
 
-    function getCoreRadius(r) {
-        return r <= 1.3 ? Math.max(0.75, r * 0.82) : Math.max(0.95, r * 0.88 - 0.14);
+    function getWtCoreRadius(r) {
+        return r <= 1.3 ? Math.max(0.75, r * 0.86) : Math.max(0.95, r * 0.88 - 0.14);
     }
 
-    function evaluateCircle(cx, cy, rad, uncovErr = 12000) {
-        const ir = Math.ceil(rad);
-        const y0 = Math.max(0, cy - ir);
-        const y1 = Math.min(H - 1, cy + ir);
-        const x0 = Math.max(0, cx - ir);
-        const x1 = Math.min(W - 1, cx + ir);
+    const maxSweepR = 40;
+    const ringDx = new Array(maxSweepR + 1), ringDy = new Array(maxSweepR + 1);
+    const tempBuckets = Array.from({ length: maxSweepR + 1 }, () => []);
+    for (let dy = -maxSweepR; dy <= maxSweepR; dy++) {
+        for (let dx = -maxSweepR; dx <= maxSweepR; dx++) {
+            const d = Math.ceil(Math.sqrt(dx * dx + dy * dy));
+            if (d <= maxSweepR) tempBuckets[d].push(dx, dy);
+        }
+    }
+    for (let r = 0; r <= maxSweepR; r++) {
+        const b = tempBuckets[r], len = b.length >> 1;
+        const dxs = new Int16Array(len), dys = new Int16Array(len);
+        for (let i = 0; i < len; i++) { dxs[i] = b[i * 2]; dys[i] = b[i * 2 + 1]; }
+        ringDx[r] = dxs; ringDy[r] = dys;
+    }
+
+    function evaluateLargeCircle(px, py, rad, uncovErr) {
+        const ir = Math.ceil(rad), step = 2;
+        const y0 = Math.max(0, py - ir), y1 = Math.min(H - 1, py + ir);
+        const x0 = Math.max(0, px - ir), x1 = Math.min(W - 1, px + ir);
         const r2 = rad * rad;
-
-        let sumT_R = 0, sumT_G = 0, sumT_B = 0;
-        let sumC2_2TC = 0;
-        let count = 0;
-        let transparentPixels = 0;
-
-        for (let y = y0; y <= y1; y++) {
-            const dy2 = (y - cy) * (y - cy);
-            const rowIdx = y * W;
-            for (let x = x0; x <= x1; x++) {
-                if ((x - cx) * (x - cx) + dy2 <= r2) {
-                    const pIdx = rowIdx + x;
-                    if (hasAlpha && !solidMask[pIdx]) {
-                        transparentPixels++;
-                        continue;
-                    }
-
-                    const idx = pIdx * 4;
-                    const tr = targetData[idx];
-                    const tg = targetData[idx + 1];
-                    const tb = targetData[idx + 2];
-
-                    sumT_R += tr;
-                    sumT_G += tg;
-                    sumT_B += tb;
-
-                    if (hasAlpha && canvasBuffer[idx + 3] === 0) {
-                        sumC2_2TC += uncovErr - (tr * tr + tg * tg + tb * tb);
-                    } else {
-                        const cr = canvasBuffer[idx];
-                        const cg = canvasBuffer[idx + 1];
-                        const cb = canvasBuffer[idx + 2];
-                        sumC2_2TC += (cr * cr - 2 * tr * cr) +
-                                     (cg * cg - 2 * tg * cg) +
-                                     (cb * cb - 2 * tb * cb);
+        let sumT_R = 0, sumT_G = 0, sumT_B = 0, sumC2_2TC = 0, count = 0, trans = 0;
+        for (let y = y0; y <= y1; y += step) {
+            const dy2 = (y - py) * (y - py), row = y * W;
+            for (let x = x0; x <= x1; x += step) {
+                if ((x - px) * (x - px) + dy2 <= r2) {
+                    const pIdx = row + x;
+                    if (hasAlpha && !solidMask[pIdx]) { trans++; continue; }
+                    const tr = targetR[pIdx], tg = targetG[pIdx], tb = targetB[pIdx];
+                    sumT_R += tr; sumT_G += tg; sumT_B += tb;
+                    if (!covFlag[pIdx]) sumC2_2TC += uncovErr - targetSq[pIdx];
+                    else {
+                        const cr = curR[pIdx], cg = curG[pIdx], cb = curB[pIdx];
+                        sumC2_2TC += (cr * cr - 2 * tr * cr) + (cg * cg - 2 * tg * cg) + (cb * cb - 2 * tb * cb);
                     }
                     count++;
                 }
             }
         }
-
-        if (count < 1) return -1e9;
-        const penalty = hasAlpha ? transparentPixels * 250 : 0;
-        return sumC2_2TC + (sumT_R * sumT_R + sumT_G * sumT_G + sumT_B * sumT_B) / count - penalty;
+        if (count < 1 || (hasAlpha && trans > 0)) return -1e12;
+        const weight = step * step;
+        return (sumC2_2TC + (sumT_R * sumT_R + sumT_G * sumT_G + sumT_B * sumT_B) / count) * weight;
     }
 
-    function stampCircle(cx, cy, rad, onlyUncovered = false) {
-        const ir = Math.ceil(rad);
-        const y0 = Math.max(0, cy - ir);
-        const y1 = Math.min(H - 1, cy + ir);
-        const x0 = Math.max(0, cx - ir);
-        const x1 = Math.min(W - 1, cx + ir);
-        const r2 = rad * rad;
+    function evaluateBestRadiusAt(px, py, effMaxR, uncovErr) {
+        if (effMaxR > maxSweepR) {
+            const resFine = evaluateBestRadiusAt(px, py, maxSweepR, uncovErr);
+            let bestR = resFine.r, bestE = resFine.energy;
+            for (let r = maxSweepR + 8; r <= effMaxR; r += 8) {
+                const e = evaluateLargeCircle(px, py, r, uncovErr);
+                if (e > bestE) { bestE = e; bestR = r; }
+            }
+            return { r: bestR, energy: bestE };
+        }
 
-        let sumR = 0, sumG = 0, sumB = 0, weightSum = 0;
-        for (let y = y0; y <= y1; y++) {
-            const dy2 = (y - cy) * (y - cy);
-            const rowIdx = y * W;
-            for (let x = x0; x <= x1; x++) {
-                if ((x - cx) * (x - cx) + dy2 <= r2) {
-                    const pIdx = rowIdx + x;
-                    if (hasAlpha && !solidMask[pIdx]) continue;
-                    const idx = pIdx * 4;
-                    const w = hasAlpha ? targetData[idx + 3] : 255;
-                    sumR += targetData[idx] * w;
-                    sumG += targetData[idx + 1] * w;
-                    sumB += targetData[idx + 2] * w;
-                    weightSum += w;
+        const maxR = Math.floor(effMaxR);
+        let sumT_R = 0, sumT_G = 0, sumT_B = 0, sumC2_2TC = 0, count = 0, transparentPixels = 0;
+        let bestR = 1, bestEnergy = -1e12;
+
+        {
+            const pIdx = py * W + px;
+            if (!hasAlpha || solidMask[pIdx]) {
+                const tr = targetR[pIdx], tg = targetG[pIdx], tb = targetB[pIdx];
+                sumT_R += tr; sumT_G += tg; sumT_B += tb;
+                if (!covFlag[pIdx]) sumC2_2TC += uncovErr - targetSq[pIdx];
+                else {
+                    const cr = curR[pIdx], cg = curG[pIdx], cb = curB[pIdx];
+                    sumC2_2TC += (cr * cr - 2 * tr * cr) + (cg * cg - 2 * tg * cg) + (cb * cb - 2 * tb * cb);
                 }
+                count++;
+                bestEnergy = sumC2_2TC + (sumT_R * sumT_R + sumT_G * sumT_G + sumT_B * sumT_B);
+                bestR = Math.min(0.78, effMaxR);
+            } else {
+                transparentPixels++;
             }
         }
 
-        if (weightSum === 0) return null;
+        const canFast = (!hasAlpha && px >= maxR && px + maxR < W && py >= maxR && py + maxR < H);
+        const penaltyPerTrans = hasAlpha ? 350 : 0;
 
-        const avgR = Math.round(sumR / weightSum);
-        const avgG = Math.round(sumG / weightSum);
-        const avgB = Math.round(sumB / weightSum);
-        const rCore = getCoreRadius(rad);
-        const rCore2 = rCore * rCore;
-
-        for (let y = y0; y <= y1; y++) {
-            const dy2 = (y - cy) * (y - cy);
-            const rowIdx = y * W;
-            for (let x = x0; x <= x1; x++) {
-                const d2 = (x - cx) * (x - cx) + dy2;
-                if (d2 <= r2) {
-                    const pIdx = rowIdx + x;
-                    if (hasAlpha && !solidMask[pIdx]) continue;
-                    const idx = pIdx * 4;
-                    if (sealedMask && d2 <= rCore2) {
-                        sealedMask[pIdx] = 1;
+        for (let r = 1; r <= maxR; r++) {
+            const dxs = ringDx[r], dys = ringDy[r], len = dxs.length;
+            if (canFast) {
+                const base = py * W + px;
+                for (let k = 0; k < len; k++) {
+                    const pIdx = base + dys[k] * W + dxs[k];
+                    const tr = targetR[pIdx], tg = targetG[pIdx], tb = targetB[pIdx];
+                    sumT_R += tr; sumT_G += tg; sumT_B += tb;
+                    if (!covFlag[pIdx]) sumC2_2TC += uncovErr - targetSq[pIdx];
+                    else {
+                        const cr = curR[pIdx], cg = curG[pIdx], cb = curB[pIdx];
+                        sumC2_2TC += (cr * cr - 2 * tr * cr) + (cg * cg - 2 * tg * cg) + (cb * cb - 2 * tb * cb);
                     }
-                    if (onlyUncovered && canvasBuffer[idx + 3] !== 0) continue;
-                    canvasBuffer[idx] = avgR;
-                    canvasBuffer[idx + 1] = avgG;
-                    canvasBuffer[idx + 2] = avgB;
-                    canvasBuffer[idx + 3] = 255;
+                    count++;
+                }
+            } else {
+                for (let k = 0; k < len; k++) {
+                    const x = px + dxs[k], y = py + dys[k];
+                    if (x < 0 || x >= W || y < 0 || y >= H) continue;
+                    const pIdx = y * W + x;
+                    if (hasAlpha && !solidMask[pIdx]) { transparentPixels++; continue; }
+                    const tr = targetR[pIdx], tg = targetG[pIdx], tb = targetB[pIdx];
+                    sumT_R += tr; sumT_G += tg; sumT_B += tb;
+                    if (!covFlag[pIdx]) sumC2_2TC += uncovErr - targetSq[pIdx];
+                    else {
+                        const cr = curR[pIdx], cg = curG[pIdx], cb = curB[pIdx];
+                        sumC2_2TC += (cr * cr - 2 * tr * cr) + (cg * cg - 2 * tg * cg) + (cb * cb - 2 * tb * cb);
+                    }
+                    count++;
                 }
             }
+            if (count > 0) {
+                const energy = sumC2_2TC + (sumT_R * sumT_R + sumT_G * sumT_G + sumT_B * sumT_B) / count - transparentPixels * penaltyPerTrans;
+                if (energy > bestEnergy) { bestEnergy = energy; bestR = r; }
+            }
         }
+        return { r: bestR, energy: bestEnergy };
+    }
 
+    function paintAAIntoBuffer(cx, cy, rad, colR, colG, colB, updateTiles) {
+        const ir = Math.ceil(rad + 1);
+        const y0 = Math.max(0, Math.floor(cy) - ir), y1 = Math.min(H - 1, Math.ceil(cy) + ir);
+        const x0 = Math.max(0, Math.floor(cx) - ir), x1 = Math.min(W - 1, Math.ceil(cx) + ir);
+        const rIn = Math.max(0, rad - 0.5), rOut = rad + 0.5;
+        const rIn2 = rIn * rIn, rOut2 = rOut * rOut;
+        const rCov2 = rad > 6.0 ? (rad * 0.90) * (rad * 0.90) : rOut2;
+        for (let y = y0; y <= y1; y++) {
+            const dy = (y + 0.5) - cy, dy2 = dy * dy, row = y * W;
+            for (let x = x0; x <= x1; x++) {
+                const dx = (x + 0.5) - cx, d2 = dx * dx + dy2;
+                if (d2 >= rOut2) continue;
+                const p = row + x;
+                if (hasAlpha && !solidMask[p]) continue;
+                const a = d2 <= rIn2 ? 1.0 : Math.max(0, Math.min(1, rOut - Math.sqrt(d2)));
+                const markCov = d2 <= rCov2 && (rad > 6.0 || a > 0.35);
+                if (a >= 0.999 || !covFlag[p]) {
+                    curR[p] = colR; curG[p] = colG; curB[p] = colB;
+                    if (markCov) covFlag[p] = 1;
+                } else {
+                    const inv = 1 - a;
+                    curR[p] = curR[p] * inv + colR * a;
+                    curG[p] = curG[p] * inv + colG * a;
+                    curB[p] = curB[p] * inv + colB * a;
+                    if (markCov) covFlag[p] = 1;
+                }
+                const dr = targetR[p] - curR[p], dg = targetG[p] - curG[p], db = targetB[p] - curB[p];
+                errBuf[p] = covFlag[p] ? (dr * dr + dg * dg + db * db) : UNCOV_ERR_BASE;
+            }
+        }
+        if (updateTiles) {
+            const tx0 = (x0 / TILE) | 0, tx1 = (x1 / TILE) | 0;
+            const ty0 = (y0 / TILE) | 0, ty1 = (y1 / TILE) | 0;
+            for (let ty = ty0; ty <= ty1; ty++) {
+                for (let tx = tx0; tx <= tx1; tx++) recomputeTileErr(tx, ty);
+            }
+        }
+    }
+
+    function stampCircleAA(cx, cy, rad) {
+        const ir = Math.ceil(rad + 1);
+        const y0 = Math.max(0, Math.floor(cy) - ir), y1 = Math.min(H - 1, Math.ceil(cy) + ir);
+        const x0 = Math.max(0, Math.floor(cx) - ir), x1 = Math.min(W - 1, Math.ceil(cx) + ir);
+        const rIn = Math.max(0, rad - 0.5), rOut = rad + 0.5;
+        const rIn2 = rIn * rIn, rOut2 = rOut * rOut;
+        let sumW = 0, sumR = 0, sumG = 0, sumB = 0;
+        for (let y = y0; y <= y1; y++) {
+            const dy = (y + 0.5) - cy, dy2 = dy * dy, row = y * W;
+            for (let x = x0; x <= x1; x++) {
+                const dx = (x + 0.5) - cx, d2 = dx * dx + dy2;
+                if (d2 >= rOut2) continue;
+                const p = row + x;
+                if (hasAlpha && !solidMask[p]) continue;
+                const w = d2 <= rIn2 ? 1.0 : Math.max(0, Math.min(1, rOut - Math.sqrt(d2)));
+                sumW += w; sumR += w * targetR[p]; sumG += w * targetG[p]; sumB += w * targetB[p];
+            }
+        }
+        if (sumW <= 0) return null;
+        const avgR = Math.max(0, Math.min(255, Math.round(sumR / sumW)));
+        const avgG = Math.max(0, Math.min(255, Math.round(sumG / sumW)));
+        const avgB = Math.max(0, Math.min(255, Math.round(sumB / sumW)));
+        paintAAIntoBuffer(cx, cy, rad, avgR, avgG, avgB, true);
         return [avgR, avgG, avgB];
     }
 
     function makeElement(cx, cy, r, col) {
-        return {
-            nx: cx / W,
-            ny: cy / H,
-            nr: r / W,
-            r: col[0],
-            g: col[1],
-            b: col[2]
-        };
+        return { cx, cy, rad: r, nx: cx / W, ny: cy / H, nr: r / W, r: col[0], g: col[1], b: col[2] };
     }
 
     let uncovPool = [];
@@ -1700,310 +1784,568 @@ function runTextColorGeneration(imageData, params) {
         uncovPool = [];
         for (let i = 0; i < solidPixels.length; i++) {
             const p = solidPixels[i];
-            if (canvasBuffer[p * 4 + 3] === 0) {
-                uncovPool.push(p);
-            }
+            if (!covFlag[p]) uncovPool.push(p);
         }
     }
 
-    const baseEdgeWeight = Math.min(0.85, 0.55 * edgeSensitivity);
-    function runTextColorStep(maxR, edgeWeight, progress, targetList, uncovErr = 12000, uncovSampleWeight = 0) {
-        const minR = 1;
-        let bestCx = 0, bestCy = 0, bestRad = minR, bestEnergy = -1e9;
+    const baseEdgeWeight = Math.min(0.45, 0.25 * edgeSensitivity);
+    const maxLargeR = Math.min(80, Math.max(24, Math.floor(Math.min(W, H) * 0.18)));
 
-        for (let k = 0; k < candidatesPerStep; k++) {
-            let cx, cy;
-            if (uncovSampleWeight > 0 && uncovPool.length > 0 && Math.random() < uncovSampleWeight) {
+    function runStep(maxR, progress, elements, uncovErr, candidatesCount, mutationsCount) {
+        let bestPx = 0, bestPy = 0, bestRad = 1, bestEnergy = -1e12;
+        for (let k = 0; k < candidatesCount; k++) {
+            let px, py;
+            if (uncovPool.length > 0 && Math.random() < (progress > 0.75 ? 0.35 : 0.15)) {
                 const p = uncovPool[(Math.random() * uncovPool.length) | 0];
-                cx = p % W;
-                cy = (p / W) | 0;
-                if (Math.random() < 0.5) {
-                    cx = Math.max(0, Math.min(W - 1, cx + ((Math.random() * 3 - 1) | 0)));
-                    cy = Math.max(0, Math.min(H - 1, cy + ((Math.random() * 3 - 1) | 0)));
-                }
-                if (hasAlpha && !solidMask[cy * W + cx]) { cx = p % W; cy = (p / W) | 0; }
-            } else if (progress > 0.08 && edgePixels.length > 0 && Math.random() < edgeWeight) {
+                px = p % W; py = (p / W) | 0;
+            } else if (edgePixels.length > 0 && Math.random() < baseEdgeWeight * progress) {
                 const p = edgePixels[(Math.random() * edgePixels.length) | 0];
-                cx = p % W;
-                cy = (p / W) | 0;
-                if (Math.random() < 0.6) {
-                    cx = Math.max(0, Math.min(W - 1, cx + ((Math.random() * 5 - 2) | 0)));
-                    cy = Math.max(0, Math.min(H - 1, cy + ((Math.random() * 5 - 2) | 0)));
-                }
-                if (hasAlpha && !solidMask[cy * W + cx]) { cx = p % W; cy = (p / W) | 0; }
+                px = p % W; py = (p / W) | 0;
             } else {
-                const p = solidPixels[(Math.random() * solidPixels.length) | 0];
-                cx = p % W;
-                cy = (p / W) | 0;
+                const p = sampleErrorPixel();
+                px = p % W; py = (p / W) | 0;
             }
-
-            let effMaxR = getMaxAllowedRadius(cx, cy, maxR);
-            if (edgeMap[cy * W + cx] > 20) {
-                const edgeCap = Math.max(3, Math.floor(14 * (1 - progress * 0.5)));
-                effMaxR = Math.min(effMaxR, edgeCap);
-            }
-            const rad = Math.max(minR, Math.min(effMaxR, Math.floor(Math.pow(Math.random(), 2.0) * effMaxR) + 1));
-            const energy = evaluateCircle(cx, cy, rad, uncovErr);
-            if (energy > bestEnergy) {
-                bestEnergy = energy;
-                bestCx = cx;
-                bestCy = cy;
-                bestRad = rad;
-            }
+            const res = evaluateBestRadiusAt(px, py, getMaxAllowedRadiusFloat(px + 0.5, py + 0.5, maxR), uncovErr);
+            if (res.energy > bestEnergy) { bestEnergy = res.energy; bestPx = px; bestPy = py; bestRad = res.r; }
         }
 
-        for (let m = 0; m < mutationsPerStep; m++) {
-            const posDelta = Math.max(1, Math.floor(bestRad * 0.25));
-            const radDelta = Math.max(1, Math.floor(bestRad * 0.20));
-
-            const mcx = Math.max(0, Math.min(W - 1, bestCx + ((Math.random() * (posDelta * 2 + 1) - posDelta) | 0)));
-            const mcy = Math.max(0, Math.min(H - 1, bestCy + ((Math.random() * (posDelta * 2 + 1) - posDelta) | 0)));
-            if (hasAlpha && !solidMask[mcy * W + mcx]) continue;
-
-            let effMaxR = getMaxAllowedRadius(mcx, mcy, maxR);
-            if (edgeMap[mcy * W + mcx] > 20) {
-                const edgeCap = Math.max(3, Math.floor(14 * (1 - progress * 0.5)));
-                effMaxR = Math.min(effMaxR, edgeCap);
-            }
-            const mrad = Math.max(minR, Math.min(effMaxR, bestRad + ((Math.random() * (radDelta * 2 + 1) - radDelta) | 0)));
-            const energy = evaluateCircle(mcx, mcy, mrad, uncovErr);
-            if (energy > bestEnergy) {
-                bestEnergy = energy;
-                bestCx = mcx;
-                bestCy = mcy;
-                bestRad = mrad;
-            }
+        let stepSize = Math.max(2, Math.floor(bestRad * 0.35));
+        for (let m = 0; m < mutationsCount; m++) {
+            if (m === (mutationsCount >> 1)) stepSize = Math.max(1, stepSize >> 1);
+            const mpx = Math.max(0, Math.min(W - 1, bestPx + ((Math.random() * (stepSize * 2 + 1) - stepSize) | 0)));
+            const mpy = Math.max(0, Math.min(H - 1, bestPy + ((Math.random() * (stepSize * 2 + 1) - stepSize) | 0)));
+            if (hasAlpha && !solidMask[mpy * W + mpx]) continue;
+            const res = evaluateBestRadiusAt(mpx, mpy, getMaxAllowedRadiusFloat(mpx + 0.5, mpy + 0.5, maxR), uncovErr);
+            if (res.energy > bestEnergy) { bestEnergy = res.energy; bestPx = mpx; bestPy = mpy; bestRad = res.r; }
         }
 
-        const col = stampCircle(bestCx, bestCy, bestRad, false);
-        if (col) {
-            targetList.push(makeElement(bestCx, bestCy, bestRad, col));
-        }
+        const cx = bestPx + 0.5, cy = bestPy + 0.5;
+        const col = stampCircleAA(cx, cy, bestRad);
+        if (col) elements.push(makeElement(cx, cy, bestRad, col));
     }
 
     const elements = [];
-    let step = 0;
+    const sealReserve = hasAlpha ? Math.min(Math.floor(targetBudget * 0.08), 260) : Math.min(Math.floor(targetBudget * 0.02), 40);
+    const mainBudget = Math.max(1, targetBudget - sealReserve);
+    const coarseSteps = Math.min(90, Math.floor(mainBudget * 0.25));
 
-    // Stage 1: Base coverage
-    const baseElements = [];
-    if (!hasAlpha && clampToRect) {
-        const gridX = 14, gridY = Math.max(6, Math.round(14 * (H / W)));
-        const stepX = W / gridX, stepY = H / gridY;
-        const baseRad = Math.ceil(Math.hypot(stepX, stepY) / 2) + 2;
+    for (let step = 0; step < mainBudget; step++) {
+        const progress = step / mainBudget;
+        if (step % 40 === 0) refreshUncovPool();
+        const t = Math.max(0, (step - coarseSteps) / Math.max(1, mainBudget - coarseSteps));
+        const maxR = step < coarseSteps ? maxLargeR : Math.max(3, Math.floor(maxSweepR * Math.pow(1 - t, 1.8) + 3));
+        const uncovErr = progress > 0.70 ? 80000 : UNCOV_ERR_BASE;
+        runStep(maxR, progress, elements, uncovErr, step < coarseSteps ? 18 : 28, step < coarseSteps ? 10 : 12);
 
-        for (let gy = 0; gy < gridY && step < targetBudget; gy++) {
-            const cy = Math.floor((gy + 0.5) * stepY);
-            for (let gx = 0; gx < gridX && step < targetBudget; gx++) {
-                const cx = Math.floor((gx + 0.5) * stepX);
-                const r = Math.min(baseRad, getMaxAllowedRadius(cx, cy, baseRad));
-                const col = stampCircle(cx, cy, r);
-                if (col) {
-                    const el = makeElement(cx, cy, r, col);
-                    baseElements.push(el);
-                    elements.push(el);
-                    step++;
-                }
-            }
-        }
-    } else if (hasAlpha && alphaDistMap) {
-        const gridX = 12, gridY = Math.max(6, Math.round(12 * (H / W)));
-        const stepX = W / gridX, stepY = H / gridY;
-        const baseRad = Math.ceil(Math.hypot(stepX, stepY) / 2) + 2;
-
-        for (let gy = 0; gy < gridY && step < targetBudget; gy++) {
-            const cy = Math.floor((gy + 0.5) * stepY);
-            for (let gx = 0; gx < gridX && step < targetBudget; gx++) {
-                const cx = Math.floor((gx + 0.5) * stepX);
-                if (solidMask[cy * W + cx] && alphaDistMap[cy * W + cx] >= 7) {
-                    const r = Math.min(baseRad, getMaxAllowedRadius(cx, cy, baseRad, 2.5));
-                    const col = stampCircle(cx, cy, r);
-                    if (col) {
-                        const el = makeElement(cx, cy, r, col);
-                        baseElements.push(el);
-                        elements.push(el);
-                        step++;
-                    }
-                }
-            }
-        }
-    }
-
-    // Stage 2: Detail refinement
-    const detailElements = [];
-    const startDetailStep = step;
-    const sealReserve = (hasAlpha && alphaDistMap) ? Math.min(Math.floor(targetBudget * 0.08), 280) : 0;
-    const geoLimit = Math.max(step, targetBudget - sealReserve);
-    const totalGeo = Math.max(1, geoLimit - startDetailStep);
-
-    while (step < geoLimit) {
-        const batchLimit = Math.min(step + yieldInterval, geoLimit);
-        for (; step < batchLimit; step++) {
-            const progress = Math.min(1, (step - startDetailStep) / totalGeo);
-            if (hasAlpha && progress >= 0.90 && (step % 40 === 0 || uncovPool.length === 0)) {
-                refreshUncovPool();
-            }
-            const startR = Math.max(16, Math.floor(W * 0.18));
-            const decay = Math.pow(1 - progress, 2.5);
-            const maxR = Math.max(2, Math.floor(startR * decay + 2));
-            const lateMop = hasAlpha && progress >= 0.90;
-            const uncovErr = lateMop ? 24000 : 12000;
-            const uncovSampleWeight = lateMop ? 0.22 : 0;
-            const edgeWeight = Math.min(0.85, baseEdgeWeight * (0.90 + progress * 0.25));
-
-            const prevLen = detailElements.length;
-            runTextColorStep(maxR, edgeWeight, progress, detailElements, uncovErr, uncovSampleWeight);
-            if (detailElements.length > prevLen) {
-                elements.push(detailElements[detailElements.length - 1]);
-            }
-        }
-
-        self.postMessage({
-            type: 'progress',
-            step: step,
-            total: targetBudget,
-            percent: Math.min(100, Math.round((step / targetBudget) * 100)),
-            elements: elements
-        });
-    }
-
-    // Stage 3: Alpha silhouette seal
-    if (hasAlpha && alphaDistMap) {
-        const sealElements = [];
-        const sealAt = (x, y, checkSealed = false, maxCandR = 10, sr = 7) => {
-            let bestCx = x, bestCy = y, bestR = Math.max(1.25, getMaxAllowedRadius(x, y, 4));
-            let bestScore = -1;
-            const ny0 = Math.max(0, y - sr), ny1 = Math.min(H - 1, y + sr);
-            const nx0 = Math.max(0, x - sr), nx1 = Math.min(W - 1, x + sr);
-            for (let ny = ny0; ny <= ny1; ny++) {
-                for (let nx = nx0; nx <= nx1; nx++) {
-                    if (!solidMask[ny * W + nx]) continue;
-                    const candR = Math.min(maxCandR, getMaxAllowedRadius(nx, ny, maxCandR));
-                    const rCore = getCoreRadius(candR);
-                    const rCore2 = rCore * rCore;
-                    const dist2 = (nx - x) * (nx - x) + (ny - y) * (ny - y);
-                    if (dist2 <= rCore2) {
-                        let uncov = 0;
-                        const ir = Math.ceil(rCore);
-                        const cy0 = Math.max(0, ny - ir), cy1 = Math.min(H - 1, ny + ir);
-                        const cx0 = Math.max(0, nx - ir), cx1 = Math.min(W - 1, nx + ir);
-                        for (let cyy = cy0; cyy <= cy1; cyy++) {
-                            const dy2 = (cyy - ny) * (cyy - ny), rOff = cyy * W;
-                            for (let cxx = cx0; cxx <= cx1; cxx++) {
-                                if ((cxx - nx) * (cxx - nx) + dy2 <= rCore2) {
-                                    const pi = rOff + cxx;
-                                    if (solidMask[pi] && (checkSealed ? !sealedMask[pi] : canvasBuffer[pi * 4 + 3] === 0)) uncov++;
-                                }
-                            }
-                        }
-                        const score = uncov * 100 + (rCore2 - dist2);
-                        if (score > bestScore) {
-                            bestScore = score;
-                            bestCx = nx;
-                            bestCy = ny;
-                            bestR = candR;
-                        }
-                    }
-                }
-            }
-
-            const col = stampCircle(bestCx, bestCy, bestR, true);
-            if (col) {
-                sealElements.push(makeElement(bestCx, bestCy, bestR, col));
-                step++;
-            }
-        };
-
-        for (let y = 0; y < H && step < targetBudget; y += 3) {
-            const row = y * W;
-            for (let x = 0; x < W && step < targetBudget; x += 3) {
-                const pIdx = row + x;
-                if (solidMask[pIdx] && canvasBuffer[pIdx * 4 + 3] === 0) {
-                    sealAt(x, y, false, 10, 7);
-                }
-            }
-        }
-        for (const yOff of [0, 1]) {
-            for (let y = yOff; y < H && step < targetBudget; y += 2) {
-                const row = y * W;
-                for (let x = 0; x < W && step < targetBudget; x++) {
-                    const pIdx = row + x;
-                    if (solidMask[pIdx] && canvasBuffer[pIdx * 4 + 3] === 0) {
-                        sealAt(x, y, false, 8, 6);
-                    }
-                }
-            }
-        }
-
-        const countUnsealedNeighbors = (x, y) => {
-            let c = 0;
-            if (x > 0 && solidMask[y * W + x - 1] && !sealedMask[y * W + x - 1]) c++;
-            if (x < W - 1 && solidMask[y * W + x + 1] && !sealedMask[y * W + x + 1]) c++;
-            if (y > 0 && solidMask[(y - 1) * W + x] && !sealedMask[(y - 1) * W + x]) c++;
-            if (y < H - 1 && solidMask[(y + 1) * W + x] && !sealedMask[(y + 1) * W + x]) c++;
-            return c;
-        };
-        for (const yOff of [0, 1]) {
-            for (let y = yOff; y < H && step < targetBudget; y += 2) {
-                const row = y * W;
-                for (let x = 0; x < W && step < targetBudget; x += 2) {
-                    const pIdx = row + x;
-                    if (solidMask[pIdx] && alphaDistMap[pIdx] > 2.5 && !sealedMask[pIdx] && countUnsealedNeighbors(x, y) >= 2) {
-                        sealAt(x, y, true, 16, 10);
-                    }
-                }
-            }
-        }
-
-        for (const xOff of [0, 1]) {
-            for (const yOff of [0, 1]) {
-                for (let y = yOff; y < H && step < targetBudget; y += 2) {
-                    const row = y * W;
-                    for (let x = xOff; x < W && step < targetBudget; x += 2) {
-                        const pIdx = row + x;
-                        if (solidMask[pIdx] && alphaDistMap[pIdx] <= 3.5 && !sealedMask[pIdx] && countUnsealedNeighbors(x, y) >= 1) {
-                            sealAt(x, y, true, 6, 6);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (const xOff of [0, 1]) {
-            for (const yOff of [0, 1]) {
-                for (let y = yOff; y < H && step < targetBudget; y += 2) {
-                    const row = y * W;
-                    for (let x = xOff; x < W && step < targetBudget; x += 2) {
-                        const pIdx = row + x;
-                        if (solidMask[pIdx] && alphaDistMap[pIdx] <= 3.5 && !sealedMask[pIdx]) {
-                            sealAt(x, y, true, 5, 5);
-                        }
-                    }
-                }
-            }
-        }
-
-        elements.length = 0;
-        for (let i = 0; i < baseElements.length; i++) elements.push(baseElements[i]);
-        for (let i = 0; i < sealElements.length; i++) elements.push(sealElements[i]);
-        for (let i = 0; i < detailElements.length; i++) elements.push(detailElements[i]);
-
-        const fineEdgeWeight = Math.min(0.85, 0.70 * edgeSensitivity);
-        while (step < targetBudget) {
-            const batchLimit = Math.min(step + yieldInterval, targetBudget);
-            for (; step < batchLimit; step++) {
-                runTextColorStep(4, fineEdgeWeight, step / targetBudget, elements, 12000, 0);
-            }
+        if ((step + 1) % yieldInterval === 0) {
             self.postMessage({
                 type: 'progress',
-                step: step,
+                step: step + 1,
                 total: targetBudget,
-                percent: Math.min(100, Math.round((step / targetBudget) * 100)),
+                percent: Math.min(82, Math.round(((step + 1) / targetBudget) * 82)),
                 elements: elements
             });
         }
     }
 
-    const finalElements = elements.length > targetBudget ? elements.slice(0, targetBudget) : elements;
+    refreshUncovPool();
+    for (let i = 0; i < uncovPool.length && elements.length < targetBudget; i++) {
+        const p = uncovPool[i];
+        if (covFlag[p]) continue;
+        const px = p % W, py = (p / W) | 0;
+        const res = evaluateBestRadiusAt(px, py, getMaxAllowedRadiusFloat(px + 0.5, py + 0.5, 10), 120000);
+        const cx = px + 0.5, cy = py + 0.5;
+        const col = stampCircleAA(cx, cy, res.r);
+        if (col) elements.push(makeElement(cx, cy, res.r, col));
+    }
+
+    while (elements.length < targetBudget) {
+        runStep(10, 0.9, elements, UNCOV_ERR_BASE, 24, 10);
+    }
+
+    function refitColorsOnly() {
+        const owner = new Int32Array(N);
+        owner.fill(-1);
+        for (let i = 0; i < elements.length; i++) {
+            const el = elements[i], ir = Math.ceil(el.rad + 0.5), r2 = el.rad * el.rad;
+            const y0 = Math.max(0, Math.floor(el.cy) - ir), y1 = Math.min(H - 1, Math.ceil(el.cy) + ir);
+            const x0 = Math.max(0, Math.floor(el.cx) - ir), x1 = Math.min(W - 1, Math.ceil(el.cx) + ir);
+            for (let y = y0; y <= y1; y++) {
+                const dy = (y + 0.5) - el.cy, dy2 = dy * dy, row = y * W;
+                for (let x = x0; x <= x1; x++) {
+                    const dx = (x + 0.5) - el.cx;
+                    if (dx * dx + dy2 <= r2) {
+                        const p = row + x;
+                        if (!hasAlpha || solidMask[p]) owner[p] = i;
+                    }
+                }
+            }
+        }
+        const cnt = new Int32Array(elements.length);
+        const sR = new Int32Array(elements.length), sG = new Int32Array(elements.length), sB = new Int32Array(elements.length);
+        for (let p = 0; p < N; p++) {
+            const id = owner[p];
+            if (id >= 0) { cnt[id]++; sR[id] += targetR[p]; sG[id] += targetG[p]; sB[id] += targetB[p]; }
+        }
+        for (let i = 0; i < elements.length; i++) {
+            if (cnt[i] > 0) {
+                elements[i].r = Math.round(sR[i] / cnt[i]);
+                elements[i].g = Math.round(sG[i] / cnt[i]);
+                elements[i].b = Math.round(sB[i] / cnt[i]);
+            }
+        }
+    }
+
+    function rebuildBuffersFromElements(elems) {
+        curR.fill(0); curG.fill(0); curB.fill(0); covFlag.fill(0);
+        for (let i = 0; i < N; i++) errBuf[i] = solidMask[i] ? UNCOV_ERR_BASE : 0;
+        for (let i = 0; i < elems.length; i++) {
+            paintAAIntoBuffer(elems[i].cx, elems[i].cy, elems[i].rad, elems[i].r, elems[i].g, elems[i].b, false);
+        }
+        totalTileErr = 0;
+        for (let ty = 0; ty < tH; ty++) {
+            for (let tx = 0; tx < tW; tx++) { tileErr[ty * tW + tx] = 0; recomputeTileErr(tx, ty); }
+        }
+    }
+
+    refitColorsOnly();
+
+    function refineElementsAA(iters, recordImpact, useCoarseShifts) {
+        const CELL = 16, gW = Math.ceil(W / CELL), gH = Math.ceil(H / CELL);
+        const grid = Array.from({ length: gW * gH }, () => []);
+        for (let i = 0; i < elements.length; i++) {
+            const el = elements[i], ir = Math.ceil(el.rad + 2.5);
+            const gx0 = Math.max(0, Math.floor((el.cx - ir) / CELL)), gx1 = Math.min(gW - 1, Math.floor((el.cx + ir) / CELL));
+            const gy0 = Math.max(0, Math.floor((el.cy - ir) / CELL)), gy1 = Math.min(gH - 1, Math.floor((el.cy + ir) / CELL));
+            for (let gy = gy0; gy <= gy1; gy++) for (let gx = gx0; gx <= gx1; gx++) grid[gy * gW + gx].push(i);
+        }
+
+        const seenStamp = new Int32Array(elements.length);
+        const impactArr = recordImpact ? new Float32Array(elements.length) : null;
+        if (impactArr) impactArr.fill(1e9);
+        let stamp = 1;
+        const maxPatchDim = 84;
+        const underR = new Float32Array(maxPatchDim * maxPatchDim);
+        const underG = new Float32Array(maxPatchDim * maxPatchDim);
+        const underB = new Float32Array(maxPatchDim * maxPatchDim);
+        const underCov = new Uint8Array(maxPatchDim * maxPatchDim);
+        const aboveR = new Float32Array(maxPatchDim * maxPatchDim);
+        const aboveG = new Float32Array(maxPatchDim * maxPatchDim);
+        const aboveB = new Float32Array(maxPatchDim * maxPatchDim);
+        const beta = new Float32Array(maxPatchDim * maxPatchDim);
+
+        const deltas = useCoarseShifts ? [
+            [-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1],
+            [-0.5, 0, 0], [0.5, 0, 0], [0, -0.5, 0], [0, 0.5, 0], [0, 0, -0.5], [0, 0, 0.5],
+            [-0.5, -0.5, 0], [0.5, 0.5, 0], [-0.5, 0.5, 0], [0.5, -0.5, 0],
+            [-0.25, 0, 0], [0.25, 0, 0], [0, -0.25, 0], [0, 0.25, 0], [0, 0, -0.25], [0, 0, 0.25]
+        ] : [
+            [-0.5, 0, 0], [0.5, 0, 0], [0, -0.5, 0], [0, 0.5, 0], [0, 0, -0.5], [0, 0, 0.5],
+            [-0.25, 0, 0], [0.25, 0, 0], [0, -0.25, 0], [0, 0.25, 0], [0, 0, -0.25], [0, 0, 0.25]
+        ];
+
+        for (let it = 0; it < iters; it++) {
+            for (let i = 0; i < elements.length; i++) {
+                const el = elements[i];
+                if (el.rad > 34) continue;
+                const ir = Math.ceil(el.rad + 0.5) + 2;
+                const bx0 = Math.max(0, Math.floor(el.cx) - ir), bx1 = Math.min(W - 1, Math.ceil(el.cx) + ir);
+                const by0 = Math.max(0, Math.floor(el.cy) - ir), by1 = Math.min(H - 1, Math.ceil(el.cy) + ir);
+                const pw = bx1 - bx0 + 1, ph = by1 - by0 + 1;
+                if (pw > maxPatchDim || ph > maxPatchDim) continue;
+
+                stamp++;
+                const neighbors = [];
+                const gx0 = (bx0 / CELL) | 0, gx1 = (bx1 / CELL) | 0;
+                const gy0 = (by0 / CELL) | 0, gy1 = (by1 / CELL) | 0;
+                for (let gy = gy0; gy <= gy1; gy++) {
+                    for (let gx = gx0; gx <= gx1; gx++) {
+                        const cell = grid[gy * gW + gx];
+                        for (let c = 0; c < cell.length; c++) {
+                            const j = cell[c];
+                            if (j !== i && seenStamp[j] !== stamp) { seenStamp[j] = stamp; neighbors.push(j); }
+                        }
+                    }
+                }
+                neighbors.sort((a, b) => a - b);
+
+                const pLen = pw * ph;
+                underR.fill(0, 0, pLen); underG.fill(0, 0, pLen); underB.fill(0, 0, pLen); underCov.fill(0, 0, pLen);
+                aboveR.fill(0, 0, pLen); aboveG.fill(0, 0, pLen); aboveB.fill(0, 0, pLen); beta.fill(1, 0, pLen);
+
+                for (let n = 0; n < neighbors.length; n++) {
+                    const j = neighbors[n], nb = elements[j];
+                    const rIn = Math.max(0, nb.rad - 0.5), rOut = nb.rad + 0.5;
+                    const rIn2 = rIn * rIn, rOut2 = rOut * rOut, nir = Math.ceil(rOut);
+                    const ny0 = Math.max(by0, Math.floor(nb.cy) - nir), ny1 = Math.min(by1, Math.ceil(nb.cy) + nir);
+                    const nx0 = Math.max(bx0, Math.floor(nb.cx) - nir), nx1 = Math.min(bx1, Math.ceil(nb.cx) + nir);
+                    if (j < i) {
+                        for (let y = ny0; y <= ny1; y++) {
+                            const dy = (y + 0.5) - nb.cy, dy2 = dy * dy, pRow = (y - by0) * pw;
+                            for (let x = nx0; x <= nx1; x++) {
+                                const dx = (x + 0.5) - nb.cx, d2 = dx * dx + dy2;
+                                if (d2 >= rOut2) continue;
+                                const pi = pRow + (x - bx0);
+                                const a = d2 <= rIn2 ? 1.0 : Math.max(0, Math.min(1, rOut - Math.sqrt(d2)));
+                                if (a >= 0.999 || !underCov[pi]) {
+                                    underR[pi] = nb.r; underG[pi] = nb.g; underB[pi] = nb.b;
+                                    if (a > 0.25) underCov[pi] = 1;
+                                } else {
+                                    const inv = 1 - a;
+                                    underR[pi] = underR[pi] * inv + nb.r * a;
+                                    underG[pi] = underG[pi] * inv + nb.g * a;
+                                    underB[pi] = underB[pi] * inv + nb.b * a;
+                                }
+                            }
+                        }
+                    } else {
+                        for (let y = ny0; y <= ny1; y++) {
+                            const dy = (y + 0.5) - nb.cy, dy2 = dy * dy, pRow = (y - by0) * pw;
+                            for (let x = nx0; x <= nx1; x++) {
+                                const dx = (x + 0.5) - nb.cx, d2 = dx * dx + dy2;
+                                if (d2 >= rOut2) continue;
+                                const pi = pRow + (x - bx0);
+                                if (beta[pi] <= 0.001) continue;
+                                const a = d2 <= rIn2 ? 1.0 : Math.max(0, Math.min(1, rOut - Math.sqrt(d2)));
+                                const inv = 1 - a;
+                                aboveR[pi] = aboveR[pi] * inv + nb.r * a;
+                                aboveG[pi] = aboveG[pi] * inv + nb.g * a;
+                                aboveB[pi] = aboveB[pi] * inv + nb.b * a;
+                                beta[pi] *= inv;
+                            }
+                        }
+                    }
+                }
+
+                function evalLocalAA(cx, cy, rad, rejectBleed) {
+                    const rIn = Math.max(0, rad - 0.5), rOut = rad + 0.5;
+                    const rIn2 = rIn * rIn, rOut2 = rOut * rOut, r2 = rad * rad;
+                    let sumW2 = 0, sumWR = 0, sumWG = 0, sumWB = 0, sumBaseTerm = 0, transPen = 0, uncovBonus = 0;
+                    let sumTR = 0, sumTG = 0, sumTB = 0, sumA = 0;
+                    let minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
+                    for (let y = by0; y <= by1; y++) {
+                        const dy = (y + 0.5) - cy, dy2 = dy * dy, pRow = (y - by0) * pw, wRow = y * W;
+                        for (let x = bx0; x <= bx1; x++) {
+                            const pi = pRow + (x - bx0);
+                            const dx = (x + 0.5) - cx, d2 = dx * dx + dy2;
+                            if (d2 >= rOut2) continue;
+                            const a = d2 <= rIn2 ? 1.0 : Math.max(0, Math.min(1, rOut - Math.sqrt(d2)));
+                            const wp = wRow + x;
+                            if (hasAlpha && !solidMask[wp]) {
+                                if (rejectBleed && rad > 2.0 && d2 <= r2) return null;
+                                transPen += a * 650;
+                                continue;
+                            }
+                            const tr = targetR[wp], tg = targetG[wp], tb = targetB[wp];
+                            if (tr < minR) minR = tr; if (tr > maxR) maxR = tr;
+                            if (tg < minG) minG = tg; if (tg > maxG) maxG = tg;
+                            if (tb < minB) minB = tb; if (tb > maxB) maxB = tb;
+                            sumTR += a * tr; sumTG += a * tg; sumTB += a * tb; sumA += a;
+                            if (beta[pi] <= 0.001) continue;
+                            const w = beta[pi] * a;
+                            if (w <= 0.001) continue;
+                            if (!underCov[pi]) uncovBonus += w * 3500;
+                            const b = beta[pi], ur = underR[pi], ug = underG[pi], ub = underB[pi];
+                            const r0r = tr - (b * ur + aboveR[pi]);
+                            const r0g = tg - (b * ug + aboveG[pi]);
+                            const r0b = tb - (b * ub + aboveB[pi]);
+                            const w2 = w * w;
+                            sumW2 += w2;
+                            sumWR += w * (r0r + w * ur);
+                            sumWG += w * (r0g + w * ug);
+                            sumWB += w * (r0b + w * ub);
+                            sumBaseTerm += 2 * w * (r0r * ur + r0g * ug + r0b * ub) + w2 * (ur * ur + ug * ug + ub * ub);
+                        }
+                    }
+                    if (sumW2 <= 0.01) {
+                        const fr = sumA > 0 ? Math.round(sumTR / sumA) : el.r;
+                        const fg = sumA > 0 ? Math.round(sumTG / sumA) : el.g;
+                        const fb = sumA > 0 ? Math.round(sumTB / sumA) : el.b;
+                        return { e: uncovBonus - transPen, pureE: uncovBonus, r: fr, g: fg, b: fb };
+                    }
+                    const reg = 0.25;
+                    const meanR = sumTR / sumA, meanG = sumTG / sumA, meanB = sumTB / sumA;
+                    const denom = sumW2 + reg;
+                    const clampC = (v, lo, hi) => Math.max(0, Math.min(255, Math.round(Math.max(lo - 18, Math.min(hi + 18, v)))));
+                    const outR = clampC((sumWR + reg * meanR) / denom, minR, maxR);
+                    const outG = clampC((sumWG + reg * meanG) / denom, minG, maxG);
+                    const outB = clampC((sumWB + reg * meanB) / denom, minB, maxB);
+                    const pureE = (2 * (outR * sumWR + outG * sumWG + outB * sumWB) - (outR * outR + outG * outG + outB * outB) * sumW2) - sumBaseTerm + uncovBonus;
+                    return { e: pureE - transPen, pureE, r: outR, g: outG, b: outB };
+                }
+
+                let curBest = evalLocalAA(el.cx, el.cy, el.rad, false);
+                let curCx = el.cx, curCy = el.cy, curRad = el.rad;
+                for (let d = 0; d < deltas.length; d++) {
+                    const ncx = curCx + deltas[d][0], ncy = curCy + deltas[d][1], nrad = curRad + deltas[d][2];
+                    if (nrad < 0.80 || ncx < 0.5 || ncx >= W - 0.5 || ncy < 0.5 || ncy >= H - 0.5) continue;
+                    if (nrad > getMaxAllowedRadiusFloat(ncx, ncy, 45)) continue;
+                    const cand = evalLocalAA(ncx, ncy, nrad, true);
+                    if (cand && cand.e > curBest.e && (nrad >= curRad || cand.pureE >= curBest.pureE)) {
+                        curBest = cand; curCx = ncx; curCy = ncy; curRad = nrad;
+                    }
+                }
+
+                if (curCx !== el.cx || curCy !== el.cy || curRad !== el.rad ||
+                    curBest.r !== el.r || curBest.g !== el.g || curBest.b !== el.b) {
+                    el.cx = curCx; el.cy = curCy; el.rad = curRad;
+                    el.nx = curCx / W; el.ny = curCy / H; el.nr = curRad / W;
+                    el.r = curBest.r; el.g = curBest.g; el.b = curBest.b;
+                }
+                if (impactArr && it === iters - 1) impactArr[i] = curBest.pureE;
+            }
+        }
+        return impactArr;
+    }
+
+    function sealWtPinholes(impacts, innerThresh) {
+        const wtAlphaBuf = new Float32Array(N);
+        const coverCount = new Uint16Array(N);
+        for (let i = 0; i < elements.length; i++) {
+            const el = elements[i];
+            const rIn = getWtCoreRadius(el.rad), rOut = el.rad + 0.35, ir = Math.ceil(rOut);
+            const rIn2 = rIn * rIn, rOut2 = rOut * rOut, span = Math.max(0.1, rOut - rIn);
+            const y0 = Math.max(0, Math.floor(el.cy) - ir), y1 = Math.min(H - 1, Math.ceil(el.cy) + ir);
+            const x0 = Math.max(0, Math.floor(el.cx) - ir), x1 = Math.min(W - 1, Math.ceil(el.cx) + ir);
+            for (let y = y0; y <= y1; y++) {
+                const dy = (y + 0.5) - el.cy, dy2 = dy * dy, row = y * W;
+                for (let x = x0; x <= x1; x++) {
+                    const dx = (x + 0.5) - el.cx, d2 = dx * dx + dy2;
+                    if (d2 >= rOut2) continue;
+                    const p = row + x;
+                    if (hasAlpha && !solidMask[p]) continue;
+                    const a = d2 <= rIn2 ? 1.0 : Math.max(0, Math.min(1, (rOut - Math.sqrt(d2)) / span));
+                    wtAlphaBuf[p] = wtAlphaBuf[p] + a * (1 - wtAlphaBuf[p]);
+                    if (d2 <= rIn2) coverCount[p]++;
+                }
+            }
+        }
+
+        function getPinholeReq(p) {
+            if (!hasAlpha) return innerThresh;
+            if (targetA[p] >= 200) return exactDistMap[p] >= 1.4 ? innerThresh : 0.64;
+            if (targetA[p] >= 128) return Math.min(0.50, (targetA[p] / 255) * 0.72);
+            return 0;
+        }
+        const pinholes = [];
+        for (let i = 0; i < solidPixels.length; i++) {
+            const p = solidPixels[i], req = getPinholeReq(p);
+            if (req > 0 && wtAlphaBuf[p] < req) {
+                const interior = !hasAlpha || (targetA[p] >= 200 && exactDistMap[p] >= 1.4);
+                pinholes.push({ p, req, prio: (interior ? 2.0 : 1.0) * (req - wtAlphaBuf[p]) });
+            }
+        }
+        if (pinholes.length === 0) return;
+        pinholes.sort((a, b) => b.prio - a.prio);
+
+        const patchCircles = [];
+        for (let i = 0; i < pinholes.length; i++) {
+            const p = pinholes[i].p, req = pinholes[i].req;
+            if (wtAlphaBuf[p] >= req) continue;
+            const px = p % W, py = (p / W) | 0;
+            const maxPatchR = getMaxAllowedRadiusFloat(px + 0.5, py + 0.5, 6.0);
+            let bestR = Math.min(1.15, maxPatchR), bestScore = -1;
+            const tryRadii = [Math.min(1.15, maxPatchR), Math.min(2.4, maxPatchR), Math.min(3.8, maxPatchR), Math.min(5.5, maxPatchR)];
+            for (let ti = 0; ti < tryRadii.length; ti++) {
+                const rad = tryRadii[ti];
+                if (ti > 0 && Math.abs(rad - tryRadii[ti - 1]) < 0.35) continue;
+                const rCore = getWtCoreRadius(rad), rCore2 = rCore * rCore, ir = Math.ceil(rCore);
+                let hits = 0, total = 0, rSum = 0, gSum = 0, bSum = 0;
+                for (let y = Math.max(0, py - ir); y <= Math.min(H - 1, py + ir); y++) {
+                    const dy = (y + 0.5) - (py + 0.5), dy2 = dy * dy, row = y * W;
+                    for (let x = Math.max(0, px - ir); x <= Math.min(W - 1, px + ir); x++) {
+                        const dx = (x + 0.5) - (px + 0.5);
+                        if (dx * dx + dy2 <= rCore2) {
+                            const wp = row + x;
+                            if (hasAlpha && !solidMask[wp]) continue;
+                            if (wtAlphaBuf[wp] < innerThresh) hits++;
+                            total++;
+                            rSum += targetR[wp]; gSum += targetG[wp]; bSum += targetB[wp];
+                        }
+                    }
+                }
+                if (total > 0) {
+                    const ar = rSum / total, ag = gSum / total, ab = bSum / total;
+                    let varSum = 0;
+                    for (let y = Math.max(0, py - ir); y <= Math.min(H - 1, py + ir); y++) {
+                        const dy = (y + 0.5) - (py + 0.5), dy2 = dy * dy, row = y * W;
+                        for (let x = Math.max(0, px - ir); x <= Math.min(W - 1, px + ir); x++) {
+                            const dx = (x + 0.5) - (px + 0.5);
+                            if (dx * dx + dy2 <= rCore2) {
+                                const wp = row + x;
+                                if (hasAlpha && !solidMask[wp]) continue;
+                                const dr = targetR[wp] - ar, dg = targetG[wp] - ag, db = targetB[wp] - ab;
+                                varSum += dr * dr + dg * dg + db * db;
+                            }
+                        }
+                    }
+                    const score = hits * 1500 - varSum * 0.35;
+                    if (score > bestScore) { bestScore = score; bestR = rad; }
+                }
+            }
+
+            const cx = px + 0.5, cy = py + 0.5;
+            const rCore = getWtCoreRadius(bestR), rOut = bestR + 0.35, ir = Math.ceil(rOut);
+            const rCore2 = rCore * rCore, rOut2 = rOut * rOut, span = Math.max(0.1, rOut - rCore);
+            let rSum = 0, gSum = 0, bSum = 0, cnt = 0;
+            for (let y = Math.max(0, py - ir); y <= Math.min(H - 1, py + ir); y++) {
+                const dy = (y + 0.5) - cy, dy2 = dy * dy, row = y * W;
+                for (let x = Math.max(0, px - ir); x <= Math.min(W - 1, px + ir); x++) {
+                    const dx = (x + 0.5) - cx, d2 = dx * dx + dy2;
+                    if (d2 >= rOut2) continue;
+                    const wp = row + x;
+                    if (hasAlpha && !solidMask[wp]) continue;
+                    const a = d2 <= rCore2 ? 1.0 : Math.max(0, Math.min(1, (rOut - Math.sqrt(d2)) / span));
+                    wtAlphaBuf[wp] = wtAlphaBuf[wp] + a * (1 - wtAlphaBuf[wp]);
+                    if (d2 <= rCore2) {
+                        rSum += targetR[wp]; gSum += targetG[wp]; bSum += targetB[wp]; cnt++;
+                    }
+                }
+            }
+            if (cnt > 0) {
+                patchCircles.push({
+                    el: makeElement(cx, cy, bestR, [Math.round(rSum / cnt), Math.round(gSum / cnt), Math.round(bSum / cnt)]),
+                    isLarge: true
+                });
+            }
+        }
+        if (patchCircles.length === 0) return;
+
+        const needDrop = Math.max(0, (elements.length + patchCircles.length) - targetBudget);
+        if (needDrop > 0) {
+            const candidates = [];
+            for (let i = 0; i < elements.length; i++) {
+                const el = elements[i], imp = impacts ? impacts[i] : 0;
+                const maxDropImp = el.rad <= 1.8 ? 1500 : (el.rad <= 3.5 ? 3500 : 5500);
+                if (el.rad <= 12 && imp <= maxDropImp) candidates.push({ i, e: imp });
+            }
+            candidates.sort((a, b) => a.e - b.e);
+            const dropSet = new Set();
+            const dropLocked = new Uint8Array(N);
+            for (let k = 0; k < candidates.length && dropSet.size < needDrop; k++) {
+                const idx = candidates[k].i, el = elements[idx];
+                const rCore = getWtCoreRadius(el.rad), rCore2 = rCore * rCore, ir = Math.ceil(rCore);
+                const y0 = Math.max(0, Math.floor(el.cy) - ir), y1 = Math.min(H - 1, Math.ceil(el.cy) + ir);
+                const x0 = Math.max(0, Math.floor(el.cx) - ir), x1 = Math.min(W - 1, Math.ceil(el.cx) + ir);
+                let solo = false;
+                for (let y = y0; y <= y1 && !solo; y++) {
+                    const dy = (y + 0.5) - el.cy, dy2 = dy * dy, row = y * W;
+                    for (let x = x0; x <= x1; x++) {
+                        const dx = (x + 0.5) - el.cx;
+                        if (dx * dx + dy2 <= rCore2) {
+                            const p = row + x;
+                            if ((!hasAlpha || solidMask[p]) && (coverCount[p] <= 1 || dropLocked[p])) { solo = true; break; }
+                        }
+                    }
+                }
+                if (!solo) {
+                    dropSet.add(idx);
+                    for (let y = y0; y <= y1; y++) {
+                        const dy = (y + 0.5) - el.cy, dy2 = dy * dy, row = y * W;
+                        for (let x = x0; x <= x1; x++) {
+                            const dx = (x + 0.5) - el.cx;
+                            if (dx * dx + dy2 <= rCore2) {
+                                const p = row + x;
+                                if (!hasAlpha || solidMask[p]) { coverCount[p]--; dropLocked[p] = 1; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (dropSet.size > 0) {
+                const kept = [];
+                for (let i = 0; i < elements.length; i++) if (!dropSet.has(i)) kept.push(elements[i]);
+                elements.length = 0;
+                for (let i = 0; i < kept.length; i++) elements.push(kept[i]);
+            }
+        }
+
+        const avail = Math.max(0, targetBudget - elements.length);
+        const underPatches = [], topPatches = [];
+        for (let i = 0; i < patchCircles.length && i < avail; i++) {
+            if (patchCircles[i].isLarge) underPatches.push(patchCircles[i].el);
+            else topPatches.push(patchCircles[i].el);
+        }
+        if (underPatches.length > 0) {
+            const insertIdx = Math.min(elements.length, coarseSteps);
+            elements.splice(insertIdx, 0, ...underPatches);
+        }
+        for (let i = 0; i < topPatches.length; i++) elements.push(topPatches[i]);
+    }
+
+    self.postMessage({ type: 'progress', step: elements.length, total: targetBudget, percent: 85, elements });
+    const impacts = refineElementsAA(2, true, true);
+
+    const maxPrune = Math.min(320, Math.floor(targetBudget * 0.08));
+    const lowImpactIndices = [];
+    for (let i = 0; i < elements.length; i++) {
+        if (impacts[i] < 300 && elements[i].rad <= 34) lowImpactIndices.push({ i, e: impacts[i] });
+    }
+    let finalImpacts = impacts;
+    if (lowImpactIndices.length > 0) {
+        lowImpactIndices.sort((a, b) => a.e - b.e);
+        const pruneCov = new Uint16Array(N);
+        for (let i = 0; i < elements.length; i++) {
+            const el = elements[i], rCov = Math.max(0.8, el.rad - 0.15), rCov2 = rCov * rCov, ir = Math.ceil(rCov);
+            const y0 = Math.max(0, Math.floor(el.cy) - ir), y1 = Math.min(H - 1, Math.ceil(el.cy) + ir);
+            const x0 = Math.max(0, Math.floor(el.cx) - ir), x1 = Math.min(W - 1, Math.ceil(el.cx) + ir);
+            for (let y = y0; y <= y1; y++) {
+                const dy = (y + 0.5) - el.cy, dy2 = dy * dy, row = y * W;
+                for (let x = x0; x <= x1; x++) {
+                    const dx = (x + 0.5) - el.cx;
+                    if (dx * dx + dy2 <= rCov2 && (!hasAlpha || solidMask[row + x])) pruneCov[row + x]++;
+                }
+            }
+        }
+        const pruneSet = new Set();
+        const pruneLocked = new Uint8Array(N);
+        for (let k = 0; k < lowImpactIndices.length && pruneSet.size < maxPrune; k++) {
+            const idx = lowImpactIndices[k].i, el = elements[idx];
+            const rCov = Math.max(0.8, el.rad - 0.15), rCov2 = rCov * rCov, ir = Math.ceil(rCov);
+            const y0 = Math.max(0, Math.floor(el.cy) - ir), y1 = Math.min(H - 1, Math.ceil(el.cy) + ir);
+            const x0 = Math.max(0, Math.floor(el.cx) - ir), x1 = Math.min(W - 1, Math.ceil(el.cx) + ir);
+            let solo = false;
+            for (let y = y0; y <= y1 && !solo; y++) {
+                const dy = (y + 0.5) - el.cy, dy2 = dy * dy, row = y * W;
+                for (let x = x0; x <= x1; x++) {
+                    const dx = (x + 0.5) - el.cx;
+                    if (dx * dx + dy2 <= rCov2 && (!hasAlpha || solidMask[row + x]) && (pruneCov[row + x] <= 1 || pruneLocked[row + x])) {
+                        solo = true; break;
+                    }
+                }
+            }
+            if (!solo) {
+                pruneSet.add(idx);
+                for (let y = y0; y <= y1; y++) {
+                    const dy = (y + 0.5) - el.cy, dy2 = dy * dy, row = y * W;
+                    for (let x = x0; x <= x1; x++) {
+                        const dx = (x + 0.5) - el.cx;
+                        if (dx * dx + dy2 <= rCov2 && (!hasAlpha || solidMask[row + x])) { pruneCov[row + x]--; pruneLocked[row + x] = 1; }
+                    }
+                }
+            }
+        }
+        const kept = [];
+        for (let i = 0; i < elements.length; i++) if (!pruneSet.has(i)) kept.push(elements[i]);
+        elements.length = 0;
+        for (let i = 0; i < kept.length; i++) elements.push(kept[i]);
+        rebuildBuffersFromElements(elements);
+
+        while (elements.length < targetBudget) {
+            runStep(12, 0.92, elements, UNCOV_ERR_BASE, 28, 12);
+        }
+        self.postMessage({ type: 'progress', step: elements.length, total: targetBudget, percent: 91, elements });
+        finalImpacts = refineElementsAA(2, true, false);
+        sealWtPinholes(finalImpacts, hasAlpha ? 0.78 : 0.74);
+        self.postMessage({ type: 'progress', step: elements.length, total: targetBudget, percent: 97, elements });
+    } else {
+        sealWtPinholes(finalImpacts, hasAlpha ? 0.78 : 0.74);
+    }
+
+    const finalElements = (elements.length > targetBudget ? elements.slice(0, targetBudget) : elements).map(el => ({
+        nx: el.nx, ny: el.ny, nr: el.nr, r: el.r, g: el.g, b: el.b
+    }));
+
     self.postMessage({
         type: 'done',
         elements: finalElements,

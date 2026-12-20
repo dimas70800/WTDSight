@@ -8,9 +8,13 @@ function setEraserMode(mode) {
     const btnAll = document.getElementById('eraserModeAll');
     const btnLines = document.getElementById('eraserModeLines');
     const btnQuads = document.getElementById('eraserModeQuads');
+    const btnText = document.getElementById('eraserModeText');
     if (!btnAll || !btnLines || !btnQuads) return;
 
-    [btnAll, btnLines, btnQuads].forEach(btn => {
+    const buttons = [btnAll, btnLines, btnQuads];
+    if (btnText) buttons.push(btnText);
+
+    buttons.forEach(btn => {
         btn.style.background = 'transparent';
         btn.style.color = 'inherit';
         btn.style.border = '1px solid var(--border-col)';
@@ -31,6 +35,7 @@ function setEraserMode(mode) {
     if (mode === 'all') activeBtn = btnAll;
     else if (mode === 'lines') activeBtn = btnLines;
     else if (mode === 'quads') activeBtn = btnQuads;
+    else if (mode === 'text') activeBtn = btnText;
 
     if (activeBtn) {
         activeBtn.style.background = 'var(--input-bg)';
@@ -352,6 +357,13 @@ function decomposePolyTreeToQuads(polyTree, SCALE, cleanDist) {
     return quads;
 }
 
+function isEraserTouchingText(obj, eraserPolygons, erMinX, erMinY, erMaxX, erMaxY, SCALE) {
+    if (typeof isPolygonsTouchingText === 'function') {
+        return isPolygonsTouchingText(obj, eraserPolygons, erMinX, erMinY, erMaxX, erMaxY, SCALE, 'nonzero', false);
+    }
+    return false;
+}
+
 function finishEraser() {
     if (eraserPoints.length === 0) {
         cancelEraser();
@@ -443,6 +455,11 @@ function finishEraser() {
                 oMaxX = Math.max(obj.pos1.x, obj.pos2.x, obj.pos3.x, obj.pos4.x);
                 oMinY = Math.min(obj.pos1.y, obj.pos2.y, obj.pos3.y, obj.pos4.y);
                 oMaxY = Math.max(obj.pos1.y, obj.pos2.y, obj.pos3.y, obj.pos4.y);
+            } else if (obj.type === 'text' && (eraserFilterMode === 'all' || eraserFilterMode === 'text')) {
+                if (isEraserTouchingText(obj, eraserPolygons, minX, minY, maxX, maxY, SCALE)) {
+                    hadLockedIntersect = true;
+                }
+                continue;
             }
             if (!(oMaxX < minX || oMinX > maxX || oMaxY < minY || oMinY > maxY)) {
                 hadLockedIntersect = true;
@@ -575,6 +592,12 @@ function finishEraser() {
                 q.origId = id;
             }
             allNewQuads.push(...newQuads);
+        } else if (obj.type === 'text' && (eraserFilterMode === 'all' || eraserFilterMode === 'text')) {
+            if (!isEraserTouchingText(obj, eraserPolygons, minX, minY, maxX, maxY, SCALE)) {
+                continue;
+            }
+            deletedObjects.push({ id: id, object: obj });
+            objects.delete(id);
         }
     }
 
@@ -610,12 +633,19 @@ function finishEraser() {
     }
 
     if (deletedObjects.length > 0 || addedObjects.length > 0) {
+        if (typeof captureDeleteAnchors === 'function' && deletedObjects.length > 0) {
+            captureDeleteAnchors(deletedObjects, objectsList);
+        }
         if (deletedObjects.length > 0 && addedObjects.length > 0 && typeof isGeometryIdentical === 'function' && isGeometryIdentical(addedObjects, deletedObjects)) {
             for (const item of addedObjects) {
                 objects.delete(item.id);
             }
-            for (const item of deletedObjects) {
-                objects.set(item.id, item.object);
+            if (typeof restoreObjectsWithAnchors === 'function') {
+                restoreObjectsWithAnchors(deletedObjects);
+            } else {
+                for (const item of deletedObjects) {
+                    objects.set(item.id, item.object);
+                }
             }
             refreshObjectsList(true);
             cancelEraser();

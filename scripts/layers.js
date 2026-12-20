@@ -161,7 +161,12 @@ function deleteLayer(id) {
             const objLayerId = obj.layer || 1;
             if (objLayerId === id) {
                 deleted.push({ id: objId, object: obj });
-                objs.delete(objId);
+            }
+        }
+        if (deleted.length > 0) {
+            if (typeof captureDeleteAnchors === 'function') captureDeleteAnchors(deleted, objs);
+            for (let i = 0; i < deleted.length; i++) {
+                objs.delete(deleted[i].id);
             }
         }
     }
